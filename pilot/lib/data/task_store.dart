@@ -1,12 +1,16 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart' show sha1;
 import 'package:sqflite_common/sqlite_api.dart';
 
 import '../domain/tasks.dart';
+import '../io/ticktick_import.dart';
 import '../sync/revisions.dart';
 
 part 'task_store_sync.dart';
+part 'task_store_bulk.dart';
+part 'task_store_import.dart';
 
 class BackupSummary {
   final int tasks;
@@ -16,7 +20,23 @@ class BackupSummary {
 }
 
 class TaskStore {
-  static const int _schemaVersion = 2;
+  static const int _schemaVersion = 3;
+  static const Set<String> _boardStages = {'todo', 'doing'};
+  static const Set<String> _quadrants = {
+    'urgentImportant',
+    'important',
+    'urgent',
+    'neither',
+  };
+  static const String _subtasksColumn =
+      "subtasks TEXT NOT NULL DEFAULT '[]' "
+      "CHECK (length(subtasks) >= 2)";
+  static const String _boardColumn =
+      "board_stage TEXT NOT NULL DEFAULT 'todo' "
+      "CHECK (board_stage IN ('todo', 'doing'))";
+  static const String _matrixColumn =
+      'matrix_quadrant TEXT DEFAULT NULL CHECK ('
+      "matrix_quadrant IN ('urgentImportant', 'important', 'urgent', 'neither'))";
   static final Random _random = Random.secure();
   static final RegExp _datePattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
   static const Set<String> _recurrences = <String>{
@@ -62,7 +82,10 @@ class TaskStore {
               occurrence_root TEXT REFERENCES tasks(id),
               predecessor_id TEXT UNIQUE REFERENCES tasks(id),
               monthly_day INTEGER CHECK (monthly_day BETWEEN 1 AND 31),
-              created_at INTEGER NOT NULL
+              created_at INTEGER NOT NULL,
+              $_subtasksColumn,
+              $_boardColumn,
+              $_matrixColumn
             )
           ''');
           await db.execute('CREATE INDEX tasks_list_idx ON tasks(list_id)');
@@ -73,6 +96,11 @@ class TaskStore {
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) await _SyncMetadata.create(db);
+          if (oldVersion < 3) {
+            await db.execute('ALTER TABLE tasks ADD COLUMN $_subtasksColumn');
+            await db.execute('ALTER TABLE tasks ADD COLUMN $_boardColumn');
+            await db.execute('ALTER TABLE tasks ADD COLUMN $_matrixColumn');
+          }
         },
       ),
     );
@@ -80,6 +108,13 @@ class TaskStore {
   }
 
   Future<void> close() => _db.close();
+
+  /// Previews or atomically applies an additive TickTick import.
+  /// Existing tasks and lists are never updated or replaced.
+  Future<TickImportResult> importTickTick(
+    TickPreview input, {
+    required bool apply,
+  }) => _TickImport.run(_db, input, apply: apply);
 
   /// Captures the projection and sync metadata in one SQLite snapshot.
   Future<TaskSyncState> captureSyncState() =>
@@ -109,7 +144,8 @@ class TaskStore {
   }
 
   /// Reads both tables from one SQLite snapshot, including trash and history.
-  /// Version 1 uses the database column names and a JSON array for tags.
+  /// Version 2 uses database column names and arrays for tags and subtasks.
+  /// Restore also accepts exact version 1 records with metadata defaults.
   Future<String> exportBackup() => _db.transaction<String>(_exportBackup);
 
   static Future<String> _exportBackup(Transaction txn) async {
@@ -140,7 +176,11 @@ class TaskStore {
       'lists': lists,
       'tasks': <Map<String, Object?>>[
         for (final row in tasks)
-          <String, Object?>{...row, 'tags': jsonDecode(row['tags'] as String)},
+          <String, Object?>{
+            ...row,
+            'tags': jsonDecode(row['tags'] as String),
+            'subtasks': jsonDecode(row['subtasks'] as String),
+          },
       ],
     };
   }
@@ -250,6 +290,9 @@ class TaskStore {
     int? dueMinutes,
     int? priority,
     List<String> tags = const <String>[],
+    List<Subtask> subtasks = const <Subtask>[],
+    String boardStage = 'todo',
+    String? matrixQuadrant,
     String? listId,
     String recurrence = 'none',
   }) async {
@@ -261,6 +304,9 @@ class TaskStore {
       dueMinutes: dueMinutes,
       priority: priority,
       tags: tags,
+      subtasks: subtasks,
+      boardStage: boardStage,
+      matrixQuadrant: matrixQuadrant,
       listId: listId,
       recurrence: recurrence,
       createdAt: DateTime.now().toUtc().millisecondsSinceEpoch,
@@ -300,11 +346,40 @@ class TaskStore {
     await _db.delete('task_lists', where: 'id = ?', whereArgs: <Object?>[id]);
   }
 
+  /// Returns the number of distinct selected tasks whose state changed.
+  Future<int> applyBulk(
+    Iterable<String> ids,
+    TaskBulkAction action, {
+    String? listId,
+    int? priority,
+  }) {
+    return _applyBulk(
+      this,
+      _fromRow,
+      ids,
+      action,
+      listId: listId,
+      priority: priority,
+    );
+  }
+
   Future<void> _modify(
     String id,
     TaskEntry Function(TaskEntry current) change,
-  ) async {
-    await _db.transaction<void>((txn) async {
+  ) {
+    return _db.transaction<void>((txn) => _modifyIn(txn, id, change));
+  }
+
+  Future<void> _modifyIn(
+    Transaction txn,
+    String id,
+    TaskEntry Function(TaskEntry current) change, {
+    Map<String, Object?>? selectedRow,
+  }) async {
+    final Map<String, Object?> row;
+    if (selectedRow != null) {
+      row = selectedRow;
+    } else {
       final rows = await txn.query(
         'tasks',
         where: 'id = ?',
@@ -312,42 +387,39 @@ class TaskStore {
         limit: 1,
       );
       if (rows.isEmpty) throw StateError('Task does not exist: $id');
+      row = rows.single;
+    }
+    final current = _fromRow(row);
+    final updated = change(current);
+    if (identical(current, updated)) return;
+    _validate(updated);
 
-      final row = rows.single;
-      final current = _fromRow(row);
-      final updated = change(current);
-      if (identical(current, updated)) return;
-      _validate(updated);
+    // An explicit schedule change starts a new monthly day preference.
+    final keepAnchor =
+        updated.recurrence == 'monthly' &&
+        current.recurrence == 'monthly' &&
+        current.dueDate == updated.dueDate;
+    final monthlyDay = keepAnchor ? row['monthly_day'] as int? : null;
 
-      // An explicit schedule change starts a new monthly day preference.
-      final keepAnchor =
-          updated.recurrence == 'monthly' &&
-          current.recurrence == 'monthly' &&
-          current.dueDate == updated.dueDate;
-      final monthlyDay = keepAnchor ? row['monthly_day'] as int? : null;
+    await txn.update(
+      'tasks',
+      <String, Object?>{..._editableValues(updated), 'monthly_day': monthlyDay},
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+    );
 
-      await txn.update(
-        'tasks',
-        <String, Object?>{
-          ..._editableValues(updated),
-          'monthly_day': monthlyDay,
-        },
-        where: 'id = ?',
-        whereArgs: <Object?>[id],
+    if (!current.completed &&
+        updated.completed &&
+        !updated.deleted &&
+        updated.recurrence != 'none') {
+      await _createSuccessor(
+        txn,
+        updated,
+        current.occurrenceRoot ?? current.id,
+        monthlyDay,
+        current.createdAt,
       );
-
-      if (!current.completed &&
-          updated.completed &&
-          !updated.deleted &&
-          updated.recurrence != 'none') {
-        await _createSuccessor(
-          txn,
-          updated,
-          current.occurrenceRoot ?? current.id,
-          monthlyDay,
-        );
-      }
-    });
+    }
   }
 
   static Future<void> _createSuccessor(
@@ -355,6 +427,7 @@ class TaskStore {
     TaskEntry source,
     String rootId,
     int? monthlyDay,
+    int sourceCreatedAt,
   ) async {
     // The unique predecessor_id also protects the invariant in SQLite.
     // A soft-deleted successor still counts as an existing occurrence.
@@ -397,17 +470,23 @@ class TaskStore {
     }
 
     final successor = TaskEntry(
-      id: _newId(),
+      id: _successorId(source.id),
       title: source.title,
       notes: source.notes,
       dueDate: next.toIso8601String().substring(0, 10),
       dueMinutes: source.dueMinutes,
       priority: source.priority,
       tags: source.tags,
+      subtasks: [
+        for (final item in source.subtasks) item.copyWith(done: false),
+      ],
+      boardStage: 'todo',
+      matrixQuadrant: source.matrixQuadrant,
       listId: source.listId,
       recurrence: source.recurrence,
       occurrenceRoot: rootId,
-      createdAt: now.toUtc().millisecondsSinceEpoch,
+      // Use persisted provenance even when saveTask supplies a different time.
+      createdAt: sourceCreatedAt,
     );
     await txn.insert('tasks', <String, Object?>{
       ..._insertValues(successor),
@@ -416,19 +495,23 @@ class TaskStore {
     });
   }
 
-  static Map<String, Object?> _editableValues(TaskEntry task) =>
-      <String, Object?>{
-        'title': task.title,
-        'notes': task.notes,
-        'due_date': task.dueDate,
-        'due_minutes': task.dueMinutes,
-        'priority': task.priority,
-        'tags': jsonEncode(task.tags),
-        'list_id': task.listId,
-        'recurrence': task.recurrence,
-        'completed': task.completed ? 1 : 0,
-        'deleted': task.deleted ? 1 : 0,
-      };
+  static Map<String, Object?> _editableValues(
+    TaskEntry task,
+  ) => <String, Object?>{
+    'title': task.title,
+    'notes': task.notes,
+    'due_date': task.dueDate,
+    'due_minutes': task.dueMinutes,
+    'priority': task.priority,
+    'tags': jsonEncode(task.tags),
+    'subtasks': jsonEncode([for (final item in task.subtasks) item.toJson()]),
+    'board_stage': task.boardStage,
+    'matrix_quadrant': task.matrixQuadrant,
+    'list_id': task.listId,
+    'recurrence': task.recurrence,
+    'completed': task.completed ? 1 : 0,
+    'deleted': task.deleted ? 1 : 0,
+  };
 
   static Map<String, Object?> _insertValues(TaskEntry task) =>
       <String, Object?>{
@@ -448,6 +531,9 @@ class TaskStore {
       dueMinutes: row['due_minutes'] as int?,
       priority: row['priority'] as int?,
       tags: tags.cast<String>(),
+      subtasks: _Backup._decodeSubtasks(jsonDecode(row['subtasks'] as String)),
+      boardStage: row['board_stage'] as String,
+      matrixQuadrant: row['matrix_quadrant'] as String?,
       listId: row['list_id'] as String?,
       recurrence: row['recurrence'] as String,
       completed: row['completed'] == 1,
@@ -474,6 +560,18 @@ class TaskStore {
     if (!_recurrences.contains(task.recurrence)) {
       throw ArgumentError.value(task.recurrence, 'recurrence');
     }
+    if (!_boardStages.contains(task.boardStage)) {
+      throw ArgumentError.value(task.boardStage, 'boardStage');
+    }
+    if (task.matrixQuadrant != null &&
+        !_quadrants.contains(task.matrixQuadrant)) {
+      throw ArgumentError.value(task.matrixQuadrant, 'matrixQuadrant');
+    }
+    try {
+      _Backup._validateSubtasks(task.subtasks);
+    } on FormatException catch (error) {
+      throw ArgumentError.value(task.subtasks, 'subtasks', error.message);
+    }
   }
 
   static DateTime _parseDate(String value) {
@@ -493,10 +591,47 @@ class TaskStore {
     return date;
   }
 
+  // RFC 4122 UUIDv5, using the standard URL namespace in network byte order.
+  // The application prefix separates recurrence IDs from other URL names.
+  static String _successorId(String parentId) {
+    const namespace = <int>[
+      0x6b,
+      0xa7,
+      0xb8,
+      0x11,
+      0x9d,
+      0xad,
+      0x11,
+      0xd1,
+      0x80,
+      0xb4,
+      0x00,
+      0xc0,
+      0x4f,
+      0xd4,
+      0x30,
+      0xc8,
+    ];
+    final bytes = sha1
+        .convert(<int>[
+          ...namespace,
+          ...utf8.encode('urn:doto:recurrence:successor:$parentId'),
+        ])
+        .bytes
+        .sublist(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return _formatId(bytes);
+  }
+
   static String _newId() {
     final bytes = List<int>.generate(16, (_) => _random.nextInt(256));
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return _formatId(bytes);
+  }
+
+  static String _formatId(List<int> bytes) {
     final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
         '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
@@ -504,16 +639,18 @@ class TaskStore {
   }
 }
 
-/// Validated version 1 records, ready for SQLite without coercion.
+/// Validated records normalized to the current SQLite schema.
 class _Backup {
   static const String magic = 'doto-backup';
-  static const int version = 1;
+  static const int version = 2;
   static const int maxTasks = 10000;
   static const int maxLists = 1000;
   static const int _maxBytes = 8 * 1024 * 1024;
   static const int _maxStringLength = 65536;
   static const int _maxIdLength = 128;
   static const int _maxTags = 256;
+  static const int _maxSubtasks = 256;
+  static const Set<String> _subtaskKeys = {'id', 'title', 'done'};
 
   static const Set<String> _headerKeys = <String>{
     'magic',
@@ -522,7 +659,7 @@ class _Backup {
     'tasks',
   };
   static const Set<String> _listKeys = <String>{'id', 'name'};
-  static const Set<String> _taskKeys = <String>{
+  static const Set<String> _legacyTaskKeys = <String>{
     'id',
     'title',
     'notes',
@@ -539,6 +676,12 @@ class _Backup {
     'monthly_day',
     'created_at',
   };
+  static const Set<String> _taskKeys = <String>{
+    ..._legacyTaskKeys,
+    'subtasks',
+    'board_stage',
+    'matrix_quadrant',
+  };
 
   final List<Map<String, Object?>> lists;
   final List<Map<String, Object?>> tasks;
@@ -553,19 +696,18 @@ class _Backup {
     final header = _record(jsonDecode(input), _headerKeys);
     if (header['magic'] != magic ||
         header['version'] is! int ||
-        header['version'] != version) {
+        (header['version'] != 1 && header['version'] != version)) {
       throw const FormatException('Unrecognized backup format or version');
     }
     final rawLists = _array(header['lists'], maxLists, 'lists');
     final rawTasks = _array(header['tasks'], maxTasks, 'tasks');
-    // jsonDecode keeps only the last value of a repeated object key.
-    // Count the original members as well as checking each decoded key set.
-    if (memberCount !=
+    final legacy = header['version'] == 1;
+    final taskKeys = legacy ? _legacyTaskKeys : _taskKeys;
+    // Include nested checklist objects when detecting repeated JSON keys.
+    var expectedMembers =
         _headerKeys.length +
-            rawLists.length * _listKeys.length +
-            rawTasks.length * _taskKeys.length) {
-      throw const FormatException('Unexpected or duplicate backup fields');
-    }
+        rawLists.length * _listKeys.length +
+        rawTasks.length * taskKeys.length;
 
     final lists = <Map<String, Object?>>[];
     final listIds = <String>{};
@@ -585,7 +727,21 @@ class _Backup {
     final byId = <String, Map<String, Object?>>{};
     final successors = <String, String>{};
     for (final value in rawTasks) {
-      final row = _record(value, _taskKeys);
+      final raw = _record(value, taskKeys);
+      final row = <String, Object?>{
+        ...raw,
+        if (legacy) ...<String, Object?>{
+          'subtasks': const <Object?>[],
+          'board_stage': 'todo',
+          'matrix_quadrant': null,
+        },
+      };
+      final subtasks = _decodeSubtasks(row['subtasks']);
+      expectedMembers += subtasks.length * _subtaskKeys.length;
+      _text(row['board_stage'], 'board_stage');
+      if (row['matrix_quadrant'] != null) {
+        _text(row['matrix_quadrant'], 'matrix_quadrant');
+      }
       final id = _id(row['id']);
       if (byId.containsKey(id) || listIds.contains(id)) {
         throw const FormatException('Duplicate task ID');
@@ -622,7 +778,11 @@ class _Backup {
         successors[predecessor] = id;
       }
 
-      final stored = <String, Object?>{...row, 'tags': jsonEncode(tags)};
+      final stored = <String, Object?>{
+        ...row,
+        'tags': jsonEncode(tags),
+        'subtasks': jsonEncode([for (final item in subtasks) item.toJson()]),
+      };
       try {
         TaskStore._validate(TaskStore._fromRow(stored));
       } on ArgumentError {
@@ -644,8 +804,47 @@ class _Backup {
       tasks.add(stored);
     }
 
+    if (memberCount != expectedMembers) {
+      throw const FormatException('Unexpected or duplicate backup fields');
+    }
     _validateLineage(byId, successors);
     return _Backup(lists, tasks);
+  }
+
+  static List<Subtask> _decodeSubtasks(Object? value) {
+    final raw = _array(value, _maxSubtasks, 'subtasks');
+    final items = <Subtask>[];
+    for (final entry in raw) {
+      final row = _record(entry, _subtaskKeys);
+      final done = row['done'];
+      if (done is! bool) {
+        throw const FormatException('Invalid subtask completion flag');
+      }
+      items.add(
+        Subtask(
+          id: _id(row['id']),
+          title: _text(row['title'], 'subtask title'),
+          done: done,
+        ),
+      );
+    }
+    _validateSubtasks(items);
+    return items;
+  }
+
+  static void _validateSubtasks(List<Subtask> items) {
+    if (items.length > _maxSubtasks) {
+      throw const FormatException('Too many subtasks');
+    }
+    final ids = <String>{};
+    for (final item in items) {
+      if (!ids.add(_id(item.id))) {
+        throw const FormatException('Duplicate subtask ID');
+      }
+      if (_text(item.title, 'subtask title').trim().isEmpty) {
+        throw const FormatException('Subtask title must not be blank');
+      }
+    }
   }
 
   static void _validateLineage(
@@ -737,8 +936,15 @@ class _Backup {
   /// Bound nesting and collection sizes before allocating decoded objects.
   /// JSON syntax and escape validity are checked by jsonDecode afterwards.
   static int _inspectStructure(String input) {
-    final separators = List<int>.filled(5, 0);
-    const limits = <int>[0, 4, maxTasks, 15, _maxTags];
+    final limits = <int>[
+      0,
+      _headerKeys.length,
+      maxTasks,
+      _taskKeys.length,
+      max(_maxTags, _maxSubtasks),
+      _subtaskKeys.length,
+    ];
+    final separators = List<int>.filled(limits.length, 0);
     var depth = 0;
     var members = 0;
     var quoted = false;
@@ -756,7 +962,7 @@ class _Backup {
         quoted = true;
       } else if (code == 0x7b || code == 0x5b) {
         depth++;
-        if (depth > 4) {
+        if (depth >= limits.length) {
           throw const FormatException('Backup is nested too deeply');
         }
         separators[depth] = 0;

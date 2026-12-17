@@ -28,6 +28,7 @@ environment:
 # the latest version available on pub.dev. To see which dependencies have newer
 # versions available, run `flutter pub outdated`.
 dependencies:
+  crypto: ^3.0.3
   flutter:
     sdk: flutter
 
@@ -38,6 +39,7 @@ dependencies:
   sqflite_common: ^2.5.18+1
   sqflite_common_ffi: ^2.4.8
   path: ^1.9.1
+  xml: ^7.0.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

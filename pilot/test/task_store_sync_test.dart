@@ -36,6 +36,9 @@ String _withTask(String backup, String title) {
       'predecessor_id': null,
       'monthly_day': null,
       'created_at': 1700000000000,
+      'subtasks': <Object?>[],
+      'board_stage': 'todo',
+      'matrix_quadrant': null,
     },
   ];
   return jsonEncode(data);
@@ -114,6 +117,9 @@ void main() {
     final db = await factory.openDatabase(path);
     try {
       await db.execute('DROP TABLE _task_sync_state');
+      await db.execute('ALTER TABLE tasks DROP COLUMN matrix_quadrant');
+      await db.execute('ALTER TABLE tasks DROP COLUMN board_stage');
+      await db.execute('ALTER TABLE tasks DROP COLUMN subtasks');
       await db.setVersion(1);
     } finally {
       await db.close();

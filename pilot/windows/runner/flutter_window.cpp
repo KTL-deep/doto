@@ -263,6 +263,54 @@ bool FlutterWindow::OnCreate() {
         }
         backup_busy_ = false;
       });
+  reminders_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(),
+      "com.ktldeep.doto/windows_reminders",
+      &flutter::StandardMethodCodec::GetInstance());
+  reminders_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<Value>& call,
+             std::unique_ptr<flutter::MethodResult<Value>> result) {
+        if (call.method_name() != "show") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* args =
+            std::get_if<flutter::EncodableMap>(call.arguments());
+        if (args == nullptr) {
+          result->Error("invalid_arguments", "Expected a title map.");
+          return;
+        }
+        const auto it = args->find(Value(std::string("title")));
+        const auto* title = it == args->end()
+                                ? nullptr
+                                : std::get_if<std::string>(&it->second);
+        if (title == nullptr) {
+          result->Error("invalid_title", "Expected a UTF-8 title.");
+          return;
+        }
+        switch (reminder_toast_.Show(GetHandle(), *title)) {
+          case DotoToast::Status::kAccepted:
+            result->Success(Value(true));
+            return;
+          case DotoToast::Status::kInvalidTitle:
+            result->Error("invalid_title", "Invalid or oversized title.");
+            return;
+          case DotoToast::Status::kInvalidWindow:
+            result->Error("invalid_window", "Runner window unavailable.");
+            return;
+          case DotoToast::Status::kIconUnavailable:
+            result->Error("icon_unavailable", "No notification icon available.");
+            return;
+          case DotoToast::Status::kAddFailed:
+            result->Error("shell_add_failed", "Windows rejected the icon.");
+            return;
+          case DotoToast::Status::kModifyFailed:
+            result->Error("shell_modify_failed", "Windows rejected the balloon.");
+            return;
+        }
+        result->Error("notification_failed", "Unknown notification failure.");
+      });
+
   capture_window_ = GetHandle();
   capture_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
       flutter_controller_->engine()->messenger(),
@@ -337,6 +385,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (reminders_channel_) {
+    reminders_channel_->SetMethodCallHandler(nullptr);
+    reminders_channel_.reset();
+  }
+  reminder_toast_.Reset();
   if (backup_channel_) {
     backup_channel_->SetMethodCallHandler(nullptr);
     backup_channel_.reset();

@@ -117,7 +117,14 @@ class _ReminderDialogState extends State<ReminderDialog>
       if (!mounted) return;
       setState(() => _permissions = permissions);
     } catch (_) {
-      if (mounted) _feedback('Не удалось проверить разрешения Android.', true);
+      if (mounted) {
+        _feedback(
+          _windows
+              ? 'Не удалось проверить доступность напоминаний.'
+              : 'Не удалось проверить разрешения Android.',
+          true,
+        );
+      }
     } finally {
       _finish();
     }
@@ -171,13 +178,16 @@ class _ReminderDialogState extends State<ReminderDialog>
     });
   }
 
+  bool get _windows =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
   bool get _canSchedule {
     final p = _permissions;
     return !_busy &&
         p != null &&
         p.supported &&
         p.notifications &&
-        (p.exactAlarms || _allowInexact);
+        (_windows || p.exactAlarms || _allowInexact);
   }
 
   Future<void> _schedule() async {
@@ -213,6 +223,13 @@ class _ReminderDialogState extends State<ReminderDialog>
       if (!mounted) return;
       switch (result.status) {
         case ReminderStatus.scheduled:
+          if (_windows) {
+            _feedback(
+              'Напоминание установлено на $_dateLabel в $_timeLabel.',
+              false,
+            );
+            break;
+          }
           final mode = result.mode;
           if (mode == null ||
               (mode == ReminderMode.inexact && !_allowInexact)) {
@@ -281,7 +298,12 @@ class _ReminderDialogState extends State<ReminderDialog>
       if (status == ReminderStatus.cancelled) {
         _feedback('Напоминание на этом устройстве отключено.', false);
       } else {
-        _feedback('Android не подтвердил отмену напоминания.', true);
+        _feedback(
+          _windows
+              ? 'Не удалось подтвердить отмену напоминания.'
+              : 'Android не подтвердил отмену напоминания.',
+          true,
+        );
       }
     } catch (_) {
       if (mounted) _feedback('Не удалось отменить напоминание.', true);
@@ -336,6 +358,12 @@ class _ReminderDialogState extends State<ReminderDialog>
             if (_busy) const LinearProgressIndicator(),
             if (p != null && !p.supported)
               const Text('Напоминания недоступны на этом устройстве.')
+            else if (_windows)
+              const Text(
+                'Напоминания работают, только пока DoTo запущено, в том числе в свёрнутом виде. '
+                'Если Windows скрывает уведомления, доставка не гарантируется. '
+                'DoTo не включает автозапуск и не меняет настройки Windows.',
+              )
             else if (p != null && !p.notifications)
               const Text('Для напоминаний разрешите уведомления Android.')
             else if (p != null && !p.exactAlarms) ...[
@@ -356,7 +384,8 @@ class _ReminderDialogState extends State<ReminderDialog>
               ),
             ] else if (p != null)
               const Text('Точные напоминания разрешены.'),
-            if (p != null &&
+            if (!_windows &&
+                p != null &&
                 p.supported &&
                 (!p.notifications || !p.exactAlarms))
               TextButton(
@@ -371,7 +400,11 @@ class _ReminderDialogState extends State<ReminderDialog>
             if (!_busy && p == null)
               TextButton(
                 onPressed: () => _check(),
-                child: const Text('Проверить разрешения снова'),
+                child: Text(
+                  _windows
+                      ? 'Проверить доступность снова'
+                      : 'Проверить разрешения снова',
+                ),
               ),
             if (_message != null)
               Semantics(

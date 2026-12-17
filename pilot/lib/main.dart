@@ -14,10 +14,12 @@ import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
 import 'platform/global_capture.dart';
 import 'platform/reminders.dart';
+import 'platform/windows_reminders.dart';
 import 'ui/backup_dialog.dart';
 import 'ui/day_planner.dart';
 import 'ui/productivity.dart';
 import 'ui/reminder_dialog.dart';
+import 'ui/task_boards.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,6 +46,15 @@ Future<void> main() async {
       factory,
       p.join(directory.path, 'doto.sqlite'),
     );
+    WindowsReminders? windowsReminders;
+    if (Platform.isWindows) {
+      windowsReminders = WindowsReminders(directory: directory);
+      try {
+        await windowsReminders.start();
+      } catch (_) {
+        debugPrint('Не удалось запустить напоминания Windows.');
+      }
+    }
     ProductivityStore? productivityStore;
     try {
       productivityStore = await ProductivityStore.open(
@@ -58,6 +69,7 @@ Future<void> main() async {
         store: store,
         productivityStore: productivityStore,
         closeOnDispose: true,
+        windowsReminders: windowsReminders,
         recoveryDirectory: Directory(p.join(directory.path, 'recovery')),
         capture: Platform.isWindows
             ? GlobalCapture(
@@ -132,6 +144,7 @@ class DoToApp extends StatefulWidget {
     required this.store,
     this.productivityStore,
     this.closeOnDispose = false,
+    this.windowsReminders,
     this.capture,
     this.recoveryDirectory,
   });
@@ -139,6 +152,7 @@ class DoToApp extends StatefulWidget {
   final TaskStore store;
   final ProductivityStore? productivityStore;
   final bool closeOnDispose;
+  final WindowsReminders? windowsReminders;
   final GlobalCapture? capture;
   final Directory? recoveryDirectory;
 
@@ -152,6 +166,7 @@ class _DoToAppState extends State<DoToApp> {
   @override
   void dispose() {
     if (widget.closeOnDispose) {
+      unawaited(widget.windowsReminders?.close());
       unawaited(widget.productivityStore?.close());
       widget.store.close();
     }
@@ -166,6 +181,9 @@ class _DoToAppState extends State<DoToApp> {
       theme: _theme(_paper),
       themeAnimationDuration: Duration.zero,
       home: _Home(
+        reminderService: widget.windowsReminders == null
+            ? null
+            : PlatformReminderService(windows: widget.windowsReminders),
         store: widget.store,
         productivityStore: widget.productivityStore,
         capture: widget.capture,
@@ -182,6 +200,8 @@ enum _Section {
   inbox('Входящие', Icons.inbox_outlined),
   upcoming('Предстоящие', Icons.date_range_outlined),
   all('Все задачи', Icons.checklist_rounded),
+  kanban('Канбан', Icons.view_kanban_outlined),
+  matrix('Матрица Эйзенхауэра', Icons.grid_view_rounded),
   completed('Завершённые', Icons.task_alt_rounded),
   trash('Корзина', Icons.delete_outline_rounded),
   custom('Список', Icons.list_rounded);
@@ -257,6 +277,9 @@ class _Draft {
   );
 
   final TaskEntry? original;
+  late final List<Subtask> subtasks = List<Subtask>.of(
+    original?.subtasks ?? const <Subtask>[],
+  );
   final String? quickInput;
   String title;
   String notes;
@@ -269,7 +292,10 @@ class _Draft {
 }
 
 class _Home extends StatefulWidget {
+  final PlatformReminderService? reminderService;
+
   const _Home({
+    this.reminderService,
     required this.store,
     this.productivityStore,
     required this.capture,
@@ -299,6 +325,8 @@ class _HomeState extends State<_Home> {
   DateTime? _plannerDate;
   String? _listId;
   _Draft? _draft;
+  bool _selecting = false;
+  final Set<String> _selectedIds = <String>{};
   bool _searching = false;
   bool _busy = false;
   bool _loaded = false;
@@ -375,7 +403,7 @@ class _HomeState extends State<_Home> {
         _error = null;
       });
       var cancellationFailed = false;
-      if (android) {
+      if (android || widget.reminderService != null) {
         for (final id in oldTaskIds) {
           try {
             final cancellation = _cancelTaskReminder(id);
@@ -509,6 +537,8 @@ class _HomeState extends State<_Home> {
     _scaffold.currentState?.closeDrawer();
     FocusScope.of(context).unfocus();
     setState(() {
+      _selecting = false;
+      _selectedIds.clear();
       _plannerDate = section == null ? DateTime.now() : null;
       _section = section ?? _Section.all;
       _listId = id;
@@ -746,7 +776,8 @@ class _HomeState extends State<_Home> {
       _notice('Введите название задачи');
       return;
     }
-    final original = draft.original;
+    final subtasks = List<Subtask>.unmodifiable(draft.subtasks);
+    final original = draft.original?.copyWith(subtasks: subtasks);
     final date =
         draft.date ??
         (draft.minutes != null ||
@@ -767,6 +798,7 @@ class _HomeState extends State<_Home> {
           await widget.store.createTask(
             title: title,
             notes: draft.notes,
+            subtasks: subtasks,
             dueDate: date,
             dueMinutes: draft.minutes,
             priority: draft.priority,
@@ -806,9 +838,10 @@ class _HomeState extends State<_Home> {
   }
 
   Future<bool> _cancelTaskReminder(String id) async {
-    if (!androidRemindersAvailable) return true;
+    final service = widget.reminderService;
+    if (service == null && !androidRemindersAvailable) return true;
     try {
-      return await const PlatformReminderService().cancel(id) ==
+      return await (service ?? const PlatformReminderService()).cancel(id) ==
           ReminderStatus.cancelled;
     } catch (_) {
       return false;
@@ -844,6 +877,45 @@ class _HomeState extends State<_Home> {
       undo: offerUndo ? () => _complete(task, !value, offerUndo: false) : null,
     );
     if (written && value) unawaited(_cancelAfterWrite(task));
+  }
+
+  Future<void> _changeBoardStage(TaskEntry task, BoardStage stage) async {
+    if (_busy) return;
+    if (_draft?.original?.id == task.id) {
+      _notice('Сначала сохрани изменения задачи.');
+      return;
+    }
+    final completed = stage == BoardStage.done;
+    final boardStage = completed ? task.boardStage : stage.name;
+    if (task.completed == completed && task.boardStage == boardStage) return;
+    var written = false;
+    await _run(
+      write: () => widget.store.saveTask(
+        task.copyWith(boardStage: boardStage, completed: completed),
+      ),
+      onWritten: () {
+        written = true;
+        if (_draft?.original?.id == task.id) _draft = null;
+      },
+    );
+    if (written && completed && !task.completed) {
+      unawaited(_cancelAfterWrite(task));
+    }
+  }
+
+  Future<void> _moveMatrixTask(TaskEntry task, MatrixQuadrant quadrant) async {
+    if (_busy || task.matrixQuadrant == quadrant.name) return;
+    if (_draft?.original?.id == task.id) {
+      _notice('Сначала сохрани изменения задачи.');
+      return;
+    }
+    await _run(
+      write: () =>
+          widget.store.saveTask(task.copyWith(matrixQuadrant: quadrant.name)),
+      onWritten: () {
+        if (_draft?.original?.id == task.id) _draft = null;
+      },
+    );
   }
 
   Future<void> _cancelAfterWrite(TaskEntry task) async {
@@ -962,12 +1034,13 @@ class _HomeState extends State<_Home> {
     if (section == _Section.trash) return task.deleted;
     if (task.deleted) return false;
     if (section == _Section.completed) return task.completed;
+    if (section == _Section.kanban) return true;
     if (task.completed) return false;
     return switch (section) {
       _Section.today => task.dueDate == today,
       _Section.inbox => task.listId == null,
       _Section.upcoming => (task.dueDate ?? '').compareTo(today) > 0,
-      _Section.all => true,
+      _Section.all || _Section.kanban || _Section.matrix => true,
       _Section.custom => task.listId == id,
       _Section.completed || _Section.trash => false,
     };
@@ -1147,8 +1220,222 @@ class _HomeState extends State<_Home> {
     );
   }
 
-  Widget _header(bool wide) {
+  bool get _supportsBulk =>
+      _plannerDate == null &&
+      !const {'kanban', 'matrix', 'eisenhower'}.contains(_section.name);
+
+  void _toggleBulkTask(String id) {
+    if (_busy || !_selecting || _draft != null) return;
+    setState(() {
+      if (!_selectedIds.remove(id) && _selectedIds.length < 512) {
+        _selectedIds.add(id);
+      }
+    });
+  }
+
+  Future<void> _applySelection(
+    TaskBulkAction action,
+    List<TaskEntry> visible,
+  ) async {
+    if (_busy || !_selecting || !_supportsBulk || _draft != null) return;
+    final ids = visible
+        .where((task) => _selectedIds.contains(task.id))
+        .map((task) => task.id)
+        .toSet();
+    if (ids.isEmpty) return;
+    final section = _section;
+    final sourceList = _listId;
+    String? listId;
+    int? priority;
+    if (action == TaskBulkAction.trash) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Переместить в корзину?'),
+          content: Text(
+            'Выбрано задач: ${ids.length}. Их можно будет восстановить из корзины.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('В корзину'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    } else if (action == TaskBulkAction.moveToList) {
+      final lists = List<TaskListEntry>.of(_lists);
+      final choice = await showDialog<int>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          title: const Text('Переместить в список'),
+          children: [
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, 0),
+              child: const Text('Входящие'),
+            ),
+            for (var i = 0; i < lists.length; i++)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(context, i + 1),
+                child: Text(_listName(lists[i].id) ?? 'Список'),
+              ),
+          ],
+        ),
+      );
+      if (choice == null) return;
+      listId = choice == 0 ? null : lists[choice - 1].id;
+    } else if (action == TaskBulkAction.setPriority) {
+      final choice = await showDialog<int>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          title: const Text('Установить приоритет'),
+          children: [
+            for (final value in const [1, 2, 3, 0])
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(context, value),
+                child: Text(value == 0 ? 'Без приоритета' : 'P$value'),
+              ),
+          ],
+        ),
+      );
+      if (choice == null) return;
+      priority = choice == 0 ? null : choice;
+    }
+    if (!mounted ||
+        _busy ||
+        !_selecting ||
+        !_supportsBulk ||
+        _draft != null ||
+        _section != section ||
+        _listId != sourceList) {
+      return;
+    }
+    int? changed;
+    await _run(
+      write: () async {
+        changed = await widget.store.applyBulk(
+          ids,
+          action,
+          listId: listId,
+          priority: priority,
+        );
+      },
+    );
+    if (!mounted || changed == null || _error != null) return;
+    if (changed! > 0 &&
+        (action == TaskBulkAction.complete || action == TaskBulkAction.trash)) {
+      for (final task in visible) {
+        if (ids.contains(task.id) &&
+            !task.deleted &&
+            (action == TaskBulkAction.trash || !task.completed)) {
+          unawaited(_cancelAfterWrite(task));
+        }
+      }
+    }
+    setState(() {
+      _selecting = false;
+      _selectedIds.clear();
+    });
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('Изменено задач: $changed')));
+  }
+
+  Widget _header(bool wide, List<TaskEntry> visible) {
     final theme = Theme.of(context);
+    final visibleIds = visible.map((task) => task.id).toSet();
+    final count = _selectedIds.intersection(visibleIds).length;
+    final allSelected = visibleIds.isNotEmpty && count == visibleIds.length;
+    if (_selecting && _supportsBulk) {
+      return Padding(
+        padding: EdgeInsets.fromLTRB(wide ? 22 : 6, 12, 8, 12),
+        child: Row(
+          children: [
+            IconButton(
+              key: const ValueKey('bulk-close'),
+              tooltip: 'Завершить выбор',
+              icon: const Icon(Icons.close_rounded),
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _selecting = false;
+                      _selectedIds.clear();
+                    }),
+            ),
+            Expanded(
+              child: Text(
+                'Выбрано: $count',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('bulk-select-all'),
+              tooltip: allSelected
+                  ? 'Снять выделение'
+                  : 'Выбрать до 512 видимых задач',
+              icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
+              onPressed: _busy || visibleIds.isEmpty
+                  ? null
+                  : () => setState(() {
+                      _selectedIds.clear();
+                      if (!allSelected) {
+                        _selectedIds.addAll(visibleIds.take(512));
+                      }
+                    }),
+            ),
+            PopupMenuButton<TaskBulkAction>(
+              key: const ValueKey('bulk-actions'),
+              tooltip: 'Действия с выбранными задачами',
+              enabled: !_busy && count > 0 && _draft == null,
+              icon: const Icon(Icons.more_vert_rounded),
+              onSelected: (action) => _applySelection(action, visible),
+              itemBuilder: (context) => [
+                if (_section == _Section.trash)
+                  const PopupMenuItem(
+                    value: TaskBulkAction.restore,
+                    child: Text('Восстановить'),
+                  )
+                else ...[
+                  if (visible.any(
+                    (task) => _selectedIds.contains(task.id) && !task.completed,
+                  ))
+                    const PopupMenuItem(
+                      value: TaskBulkAction.complete,
+                      child: Text('Завершить'),
+                    ),
+                  if (visible.any(
+                    (task) => _selectedIds.contains(task.id) && task.completed,
+                  ))
+                    const PopupMenuItem(
+                      value: TaskBulkAction.reopen,
+                      child: Text('Вернуть в работу'),
+                    ),
+                  const PopupMenuItem(
+                    value: TaskBulkAction.moveToList,
+                    child: Text('Переместить в список…'),
+                  ),
+                  const PopupMenuItem(
+                    value: TaskBulkAction.setPriority,
+                    child: Text('Установить приоритет…'),
+                  ),
+                  const PopupMenuItem(
+                    value: TaskBulkAction.trash,
+                    child: Text('В корзину…'),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: EdgeInsets.fromLTRB(wide ? 22 : 6, 12, 8, 12),
       child: Row(
@@ -1171,6 +1458,23 @@ class _HomeState extends State<_Home> {
               ),
             ),
           ),
+          if (_supportsBulk)
+            IconButton(
+              key: const ValueKey('toggle-selection'),
+              tooltip: _draft == null
+                  ? 'Выбрать задачи'
+                  : 'Сначала закройте редактор задачи',
+              icon: const Icon(Icons.checklist_rounded),
+              onPressed: _busy || _draft != null || visible.isEmpty
+                  ? null
+                  : () {
+                      FocusScope.of(context).unfocus();
+                      setState(() {
+                        _selectedIds.clear();
+                        _selecting = true;
+                      });
+                    },
+            ),
           IconButton(
             key: const ValueKey('toggle-search'),
             tooltip: _searching ? 'Закрыть поиск' : 'Поиск',
@@ -1259,7 +1563,10 @@ class _HomeState extends State<_Home> {
   Widget _taskTile(TaskEntry task) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final selected = _draft?.original?.id == task.id;
+    final selecting = _selecting && _supportsBulk;
+    final selected = selecting
+        ? _selectedIds.contains(task.id)
+        : _draft?.original?.id == task.id;
     final listName = _listName(task.listId);
     final details = <String>[
       if (task.dueDate != null &&
@@ -1281,12 +1588,22 @@ class _HomeState extends State<_Home> {
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: task.deleted ? null : () => _open(_Draft.edit(task)),
+        onTap: selecting
+            ? (_busy ? null : () => _toggleBulkTask(task.id))
+            : task.deleted
+            ? null
+            : () => _open(_Draft.edit(task)),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 7),
           child: Row(
             children: [
-              if (task.deleted)
+              if (selecting)
+                Checkbox(
+                  key: ValueKey('select-${task.id}'),
+                  value: selected,
+                  onChanged: _busy ? null : (_) => _toggleBulkTask(task.id),
+                )
+              else if (task.deleted)
                 const SizedBox(
                   width: 48,
                   child: Icon(Icons.delete_outline_rounded, size: 20),
@@ -1377,7 +1694,10 @@ class _HomeState extends State<_Home> {
               _Section.completed => 'Здесь появятся завершённые задачи',
               _Section.trash => 'Корзина пуста',
               _Section.inbox => 'Во входящих пусто',
-              _Section.all || _Section.custom => 'Задач пока нет',
+              _Section.all ||
+              _Section.kanban ||
+              _Section.matrix ||
+              _Section.custom => 'Задач пока нет',
             };
       return Center(
         child: SingleChildScrollView(
@@ -1438,11 +1758,40 @@ class _HomeState extends State<_Home> {
     );
   }
 
+  Widget _taskContent(List<TaskEntry> tasks, String today) {
+    if (_section != _Section.kanban && _section != _Section.matrix) {
+      return _checklist(tasks);
+    }
+    return TaskBoards(
+      mode: _section == _Section.kanban
+          ? BoardMode.kanban
+          : BoardMode.eisenhower,
+      tasks: tasks,
+      stages: <String, BoardStage>{
+        for (final task in tasks)
+          task.id: task.completed
+              ? BoardStage.done
+              : task.boardStage == 'doing'
+              ? BoardStage.doing
+              : BoardStage.todo,
+      },
+      overrides: <String, MatrixQuadrant>{
+        for (final task in tasks)
+          for (final quadrant in MatrixQuadrant.values)
+            if (quadrant.name == task.matrixQuadrant) task.id: quadrant,
+      },
+      today: DateTime.parse(today),
+      onOpen: (task) => _open(_Draft.edit(task)),
+      onStageChanged: _changeBoardStage,
+      onMatrixMove: _moveMatrixTask,
+    );
+  }
+
   Widget _middle(bool wide, String today) {
     final tasks = _visible(today);
     return Column(
       children: [
-        _header(wide),
+        _header(wide, tasks),
         if (_searching)
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
@@ -1454,7 +1803,9 @@ class _HomeState extends State<_Home> {
                 hintText: 'Поиск в разделе',
                 prefixIcon: Icon(Icons.search_rounded),
               ),
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) => setState(() {
+                if (_selecting) _selectedIds.clear();
+              }),
             ),
           ),
         const Divider(height: 1),
@@ -1466,7 +1817,7 @@ class _HomeState extends State<_Home> {
             child: SizedBox.expand(
               key: ValueKey(_plannerDate != null),
               child: _plannerDate == null
-                  ? _checklist(tasks)
+                  ? _taskContent(tasks, today)
                   : DayPlanner(
                       tasks: tasks,
                       initialDate: _plannerDate!,
@@ -1477,7 +1828,8 @@ class _HomeState extends State<_Home> {
             ),
           ),
         ),
-        if (_plannerDate == null &&
+        if (!_selecting &&
+            _plannerDate == null &&
             _section != _Section.completed &&
             _section != _Section.trash) ...[
           const Divider(height: 1),
@@ -1645,7 +1997,10 @@ class _ReminderEditorState extends _EditorState {
   Widget build(BuildContext context) {
     final editor = super.build(context);
     final task = draft.original;
-    if (!androidRemindersAvailable ||
+    final service = context
+        .findAncestorWidgetOfExactType<_Home>()
+        ?.reminderService;
+    if ((service == null && !androidRemindersAvailable) ||
         task == null ||
         task.completed ||
         task.deleted) {
@@ -1663,6 +2018,7 @@ class _ReminderEditorState extends _EditorState {
             icon: const Icon(Icons.notifications_outlined),
             onPressed: () => showReminderDialog(
               context,
+              service: service,
               id: task.id,
               title: task.title,
               date: draft.date,
@@ -1678,6 +2034,119 @@ class _ReminderEditorState extends _EditorState {
 
 class _EditorState extends State<_Editor> {
   _Draft get draft => widget.draft;
+
+  Future<void> _editSubtask([Subtask? item]) async {
+    final target = draft;
+    var title = item?.title ?? '';
+    final form = GlobalKey<FormState>();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        void submit() {
+          if (form.currentState!.validate()) {
+            Navigator.pop(dialogContext, title.trim());
+          }
+        }
+
+        return AlertDialog(
+          scrollable: true,
+          title: Text(item == null ? 'Новая подзадача' : 'Изменить подзадачу'),
+          content: Form(
+            key: form,
+            child: TextFormField(
+              key: const ValueKey('subtask-title'),
+              initialValue: title,
+              autofocus: true,
+              textCapitalization: TextCapitalization.sentences,
+              textInputAction: TextInputAction.done,
+              decoration: const InputDecoration(
+                labelText: 'Название подзадачи',
+              ),
+              validator: (value) => (value ?? '').trim().isEmpty
+                  ? 'Введите название подзадачи'
+                  : null,
+              onChanged: (value) => title = value,
+              onFieldSubmitted: (_) => submit(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              key: const ValueKey('subtask-submit'),
+              onPressed: submit,
+              child: Text(item == null ? 'Добавить' : 'Готово'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || result == null || !identical(draft, target)) return;
+    setState(() {
+      final items = target.subtasks;
+      if (item == null) {
+        var stamp = DateTime.now().microsecondsSinceEpoch;
+        while (items.any((entry) => entry.id == 'subtask-$stamp')) {
+          stamp++;
+        }
+        items.add(Subtask(id: 'subtask-$stamp', title: result, done: false));
+      } else {
+        final index = items.indexWhere((entry) => entry.id == item.id);
+        if (index >= 0) items[index] = items[index].copyWith(title: result);
+      }
+    });
+  }
+
+  Widget _subtaskRow(Subtask item) {
+    return Row(
+      key: ValueKey('subtask-${item.id}'),
+      children: [
+        Checkbox(
+          key: ValueKey('subtask-check-${item.id}'),
+          semanticLabel: 'Выполнение подзадачи «${item.title}»',
+          value: item.done,
+          onChanged: (value) {
+            if (value == null) return;
+            final index = draft.subtasks.indexWhere(
+              (entry) => entry.id == item.id,
+            );
+            if (index < 0) return;
+            setState(() {
+              draft.subtasks[index] = item.copyWith(done: value);
+            });
+          },
+        ),
+        Expanded(
+          child: TextButton(
+            key: ValueKey('subtask-edit-${item.id}'),
+            style: TextButton.styleFrom(
+              alignment: AlignmentDirectional.centerStart,
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+              foregroundColor: Theme.of(context).colorScheme.onSurface,
+            ),
+            onPressed: () => _editSubtask(item),
+            child: Text(
+              item.title,
+              semanticsLabel: 'Изменить подзадачу «${item.title}»',
+              style: TextStyle(
+                decoration: item.done ? TextDecoration.lineThrough : null,
+              ),
+            ),
+          ),
+        ),
+        IconButton(
+          key: ValueKey('subtask-remove-${item.id}'),
+          tooltip: 'Удалить подзадачу «${item.title}»',
+          icon: const Icon(Icons.close_rounded, size: 20),
+          onPressed: () => setState(() {
+            draft.subtasks.removeWhere((entry) => entry.id == item.id);
+          }),
+        ),
+      ],
+    );
+  }
 
   Future<void> _pickDate() async {
     final initial = DateTime.tryParse(draft.date ?? '') ?? DateTime.now();
@@ -1832,7 +2301,26 @@ class _EditorState extends State<_Editor> {
                 ),
                 onChanged: (value) => draft.notes = value,
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
+              Semantics(
+                header: true,
+                child: Text(
+                  'Подзадачи',
+                  key: const ValueKey('edit-subtasks'),
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+              for (final item in draft.subtasks) _subtaskRow(item),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  key: const ValueKey('subtask-add'),
+                  onPressed: () => _editSubtask(),
+                  icon: const Icon(Icons.add_rounded, size: 20),
+                  label: const Text('Добавить подзадачу'),
+                ),
+              ),
+              const SizedBox(height: 12),
               _picker(
                 name: 'date',
                 icon: Icons.calendar_today_outlined,

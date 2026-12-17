@@ -102,7 +102,7 @@ void main() {
       final snapshot = await store.exportBackup();
       final data = _decode(snapshot);
       expect(data['magic'], 'doto-backup');
-      expect(data['version'], 1);
+      expect(data['version'], 2);
       final january = _task(data);
       final february = _task(data, 1);
       expect(january['completed'], 1);
@@ -237,7 +237,7 @@ void main() {
       '$before trailing',
       '[[[[[0]]]]]',
       jsonEncode(_decode(before)..['magic'] = 'another-application'),
-      jsonEncode(_decode(before)..['version'] = 2),
+      jsonEncode(_decode(before)..['version'] = 3),
       jsonEncode(_decode(before)..['version'] = 1.0),
       jsonEncode(_decode(before)..['version'] = '1'),
       jsonEncode(_decode(before)..remove('lists')),

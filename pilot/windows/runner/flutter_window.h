@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "doto_toast.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -34,6 +35,10 @@ class FlutterWindow : public Win32Window {
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> backup_channel_;
   bool backup_busy_ = false;
+
+  DotoToast reminder_toast_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      reminders_channel_;
 
   void ResetCapture();
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> capture_channel_;
