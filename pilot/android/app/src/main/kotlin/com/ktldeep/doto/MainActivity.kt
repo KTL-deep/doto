@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -23,9 +24,20 @@ class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var pendingPermission: MethodChannel.Result? = null
     private var backupChannel: MethodChannel? = null
-    private class BackupRequest(val result: MethodChannel.Result, val contents: String?) {
+    private class BackupRequest(
+        val result: MethodChannel.Result,
+        val contents: String?,
+        val csv: Boolean
+    ) {
         var processing = false
+        val requestCode: Int
+            get() = when {
+                csv -> BACKUP_READ_CSV
+                contents != null -> BACKUP_SAVE
+                else -> BACKUP_READ
+            }
     }
+    private class InvalidCsvSelection : IOException()
     private var pendingBackup: BackupRequest? = null
     private class BackupTooLarge : IOException()
 
@@ -38,6 +50,7 @@ class MainActivity : FlutterActivity() {
             backup.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "read" -> chooseBackup(null, result)
+                    "readCsv" -> chooseBackup(null, result, csv = true)
                     "save" -> {
                         val text = call.arguments as? String
                         if (text == null) {
@@ -168,7 +181,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun chooseBackup(contents: String?, result: MethodChannel.Result) {
+    private fun chooseBackup(
+        contents: String?,
+        result: MethodChannel.Result,
+        csv: Boolean = false
+    ) {
         if (pendingBackup != null) {
             result.error("busy", "A backup operation is active", null)
             return
@@ -177,7 +194,7 @@ class MainActivity : FlutterActivity() {
             result.error("too_large", "Backup exceeds 8 MiB", null)
             return
         }
-        val request = BackupRequest(result, contents)
+        val request = BackupRequest(result, contents, csv)
         pendingBackup = request
         if (contents == null) {
             launchBackup(request)
@@ -207,11 +224,19 @@ class MainActivity : FlutterActivity() {
         val saving = request.contents != null
         val intent = Intent(if (saving) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("application/json")
+            .setType(if (request.csv) "*/*" else "application/json")
             .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        if (request.csv) {
+            // Different document providers label the same CSV differently.
+            // verifyCsvSelection still checks .csv before any bytes are read.
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "text/csv", "text/comma-separated-values", "application/csv",
+                "application/vnd.ms-excel", "text/plain", "application/octet-stream"
+            ))
+        }
         if (saving) intent.putExtra(Intent.EXTRA_TITLE, "DoTo-backup.json")
         try {
-            startActivityForResult(intent, if (saving) BACKUP_SAVE else BACKUP_READ)
+            startActivityForResult(intent, request.requestCode)
         } catch (_: Exception) {
             completeBackup(request, null, "dialog_error")
         }
@@ -224,10 +249,37 @@ class MainActivity : FlutterActivity() {
         else request.result.error(error, "Backup operation failed", null)
     }
 
+    private fun verifyCsvSelection(uri: Uri) {
+        val resolver = applicationContext.contentResolver
+        val valid = try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (column < 0 || !cursor.moveToFirst() || cursor.isNull(column)) {
+                    return@use false
+                }
+                val name = cursor.getString(column) ?: return@use false
+                name.length > 4 &&
+                    name.dropLast(4).isNotBlank() &&
+                    name.endsWith(".csv", ignoreCase = true) &&
+                    name.none { it == '/' || it == '\\' || it.isISOControl() } &&
+                    !cursor.moveToNext()
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!valid) throw InvalidCsvSelection()
+    }
+
     private fun handleBackup(code: Int, status: Int, data: Intent?) {
         val request = pendingBackup ?: return
         val saving = request.contents != null
-        if (request.processing || code != (if (saving) BACKUP_SAVE else BACKUP_READ)) return
+        if (request.processing || code != request.requestCode) return
         if (status == Activity.RESULT_CANCELED) {
             completeBackup(request, if (saving) false else null)
             return
@@ -250,6 +302,7 @@ class MainActivity : FlutterActivity() {
                     output.use { it.write(bytes) }
                     value = true
                 } else {
+                    if (request.csv) verifyCsvSelection(uri)
                     val input = resolver.openInputStream(uri) ?: throw IOException()
                     input.use { stream ->
                         val bytes = ByteArrayOutputStream()
@@ -270,6 +323,8 @@ class MainActivity : FlutterActivity() {
                 "too_large"
             } catch (_: CharacterCodingException) {
                 "invalid_utf8"
+            } catch (_: InvalidCsvSelection) {
+                "invalid_selection"
             } catch (_: Exception) {
                 "io_error"
             }
@@ -299,7 +354,8 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == SETTINGS_REQUEST) finishPermissionRequest()
-        if (requestCode == BACKUP_READ || requestCode == BACKUP_SAVE) {
+        if (requestCode == BACKUP_READ || requestCode == BACKUP_SAVE ||
+            requestCode == BACKUP_READ_CSV) {
             handleBackup(requestCode, resultCode, data)
         }
     }
@@ -320,6 +376,7 @@ class MainActivity : FlutterActivity() {
         const val SETTINGS_REQUEST = 6411
         const val BACKUP_READ = 6412
         const val BACKUP_SAVE = 6413
+        const val BACKUP_READ_CSV = 6414
         const val BACKUP_LIMIT = 8 * 1024 * 1024
         val backupWorker = Executors.newSingleThreadExecutor()
 

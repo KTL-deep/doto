@@ -14,7 +14,7 @@ class BackupFiles {
   static const int maxBytes = 8 * 1024 * 1024;
   final MethodChannel _channel;
 
-  static void _validate(String value) {
+  static void validateText(String value) {
     if (value.length > maxBytes) {
       throw const FormatException('Backup exceeds 8 MiB');
     }
@@ -62,7 +62,7 @@ class BackupFiles {
   }
 
   Future<bool> save(String contents) async {
-    _validate(contents);
+    validateText(contents);
     final result = await _invoke('save', contents);
     if (result is! bool) {
       throw const FormatException('Invalid backup save response');
@@ -70,13 +70,17 @@ class BackupFiles {
     return result;
   }
 
-  Future<String?> read() async {
-    final result = await _invoke('read');
+  Future<String?> read() => _read('read');
+
+  Future<String?> readCsv() => _read('readCsv');
+
+  Future<String?> _read(String method) async {
+    final result = await _invoke(method);
     if (result == null) return null;
     if (result is! String) {
       throw const FormatException('Invalid backup read response');
     }
-    _validate(result);
+    validateText(result);
     return result;
   }
 }

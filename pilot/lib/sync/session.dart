@@ -8,6 +8,8 @@ import 'pack_coordinator.dart';
 import 'sqlite_adapter.dart';
 import 'revisions.dart';
 
+export 'sqlite_adapter.dart' show SyncConflict, ConflictChoiceResult;
+
 const _uuidPattern =
     r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
 final _uuid = RegExp('^$_uuidPattern\$');
@@ -337,6 +339,15 @@ Future<void> saveSyncRecovery(Directory privateDirectory, String source) async {
   }
 }
 
+enum ConflictInspectionStatus { ready, unavailable, busy, failed }
+
+final class ConflictInspection {
+  final ConflictInspectionStatus status;
+  final List<SyncConflict> conflicts;
+
+  const ConflictInspection(this.status, {this.conflicts = const []});
+}
+
 enum _Operation { discover, create, join, sync }
 
 final class SyncSession {
@@ -377,6 +388,84 @@ final class SyncSession {
       throw const FormatException('Invalid local dataset');
     }
     return id as String?;
+  }
+
+  Future<SqliteAdapter?> _conflictAdapter({String? expectedDatasetId}) async {
+    final config = await _files.read();
+    final dataset = config?.datasetId;
+    if (config == null ||
+        dataset == null ||
+        (expectedDatasetId != null && expectedDatasetId != dataset) ||
+        await _bound() != dataset) {
+      return null;
+    }
+    // The adapter independently validates its captured history binding.
+    return SqliteAdapter(
+      store: _store,
+      datasetId: dataset,
+      deviceId: config.deviceId,
+      saveVerifiedRecovery: (source) async {
+        await saveSyncRecovery(privateDirectory, source);
+        final current = await _files.read();
+        if (current == null ||
+            current.datasetId != dataset ||
+            current.deviceId != config.deviceId ||
+            current.baseUrl != config.baseUrl ||
+            current.username != config.username) {
+          throw StateError('Sync binding changed during recovery');
+        }
+      },
+    );
+  }
+
+  /// Local inspection only. No credentials, transport or database writes.
+  Future<ConflictInspection> inspectConflicts() async {
+    final key = privateDirectory.absolute.uri.normalizePath().toString();
+    if (!_active.add(key)) {
+      return const ConflictInspection(ConflictInspectionStatus.busy);
+    }
+    try {
+      final adapter = await _conflictAdapter();
+      if (adapter == null) {
+        return const ConflictInspection(ConflictInspectionStatus.unavailable);
+      }
+      final conflicts = await adapter.inspectConflicts();
+      return ConflictInspection(
+        ConflictInspectionStatus.ready,
+        conflicts: conflicts,
+      );
+    } catch (_) {
+      return const ConflictInspection(ConflictInspectionStatus.failed);
+    } finally {
+      _active.remove(key);
+    }
+  }
+
+  /// Commit a local merge revision. Upload requires a later explicit sync.
+  Future<ConflictChoiceResult> chooseConflict({
+    required String datasetId,
+    required String entityType,
+    required String entityId,
+    required String selectedRevisionId,
+    required List<String> expectedHeadIds,
+  }) async {
+    final key = privateDirectory.absolute.uri.normalizePath().toString();
+    if (!_active.add(key)) return ConflictChoiceResult.busy;
+    try {
+      final expected = List<String>.unmodifiable(expectedHeadIds);
+      final adapter = await _conflictAdapter(expectedDatasetId: datasetId);
+      if (adapter == null) return ConflictChoiceResult.unavailable;
+      return await adapter.chooseConflict(
+        entityType: entityType,
+        entityId: entityId,
+        selectedRevisionId: selectedRevisionId,
+        expectedHeadIds: expected,
+      );
+    } catch (_) {
+      return ConflictChoiceResult.failed;
+    } finally {
+      _active.remove(key);
+    }
   }
 
   Future<SyncSessionResult> discover({

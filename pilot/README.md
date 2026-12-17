@@ -1,17 +1,31 @@
-# doto
+# DoTo для Windows и Android
 
-A new Flutter project.
+Локальный менеджер задач: работает без аккаунта и интернета. Настраиваемая синхронизация с Nextcloud подключается отдельно.
 
-## Getting Started
+## Установка
 
-This project is a starting point for a Flutter application.
+- **Windows x64:** скачайте ZIP из [GitHub Releases](https://github.com/KTL-deep/doto/releases), распакуйте всю папку и запустите `doto.exe`. При обновлении замените файлы программы, не удаляя данные DoTo.
+- **Android:** скачайте подписанный APK с той же страницы. Для обновлений через [Obtainium](https://github.com/ImranR98/Obtainium) добавьте источник `https://github.com/KTL-deep/doto`.
 
-A few resources to get you started if this is your first Flutter project:
+## Что умеет пилот
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+- Входящие, умные разделы, списки, теги, поиск, подзадачи, массовые операции, корзина.
+- Быстрый ввод: `Позвонить заказчику ^сегодня @14:30 !3 #работа`. На Windows можно включить системную комбинацию `Ctrl+Alt+Space` в разделе «Быстрое добавление».
+- Календарь и план дня, канбан, матрица Эйзенхауэра, привычки и Pomodoro.
+- Повтор задач по дням, неделям или месяцам. Напоминания на Android требуют разрешения. На Windows напоминания работают, пока DoTo запущен, в том числе в свёрнутом окне.
+- Резервная копия задач в JSON и импорт CSV из TickTick с предпросмотром. Импорт добавляет только новые записи; подзадачи, правила повторов, напоминания и вложения из CSV не переносятся.
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Синхронизация Nextcloud
+
+1. Создайте пароль приложения в настройках безопасности Nextcloud.
+2. В DoTo откройте «Синхронизация», укажите корневой HTTPS-адрес Nextcloud, имя пользователя и пароль приложения.
+3. На первом устройстве создайте набор данных. На втором выберите поиск наборов, выберите тот же UUID и подтвердите объединение.
+4. На каждом устройстве запускайте синхронизацию вручную. Пароль приложения не сохраняется. Если правки разошлись, откройте «Сравнить версии», выберите вариант и снова синхронизируйте.
+
+Синхронизируются задачи, их поля, подзадачи и списки. Привычки, таймер, история Pomodoro и расписание локальных напоминаний остаются на устройстве. Сервер хранит содержимое задач и историю изменений: HTTPS защищает передачу, но не скрывает данные от администратора вашего Nextcloud.
+
+## Сборка
+
+Нативный проект расположен в `pilot/`. Из этой папки: `flutter pub get`, `flutter analyze`, `flutter test`, затем `flutter build windows --release` или `flutter build apk --debug`. Для подписанного Android-релиза Gradle требует переменные `DOTO_SIGNING_STORE`, `DOTO_SIGNING_STORE_PASSWORD`, `DOTO_SIGNING_KEY_ALIAS` и `DOTO_SIGNING_KEY_PASSWORD`. Не добавляйте ключ или пароли в Git. Используйте один ключ и повышайте номер сборки для каждого публичного обновления.
+
+Старый веб-прототип и его база не используются нативным приложением.

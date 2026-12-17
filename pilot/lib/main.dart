@@ -15,7 +15,10 @@ import 'domain/tasks.dart';
 import 'platform/global_capture.dart';
 import 'platform/reminders.dart';
 import 'platform/windows_reminders.dart';
+import 'sync/session.dart';
 import 'ui/backup_dialog.dart';
+import 'ui/sync_dialog.dart';
+import 'ui/ticktick_dialog.dart';
 import 'ui/day_planner.dart';
 import 'ui/productivity.dart';
 import 'ui/reminder_dialog.dart';
@@ -46,6 +49,10 @@ Future<void> main() async {
       factory,
       p.join(directory.path, 'doto.sqlite'),
     );
+    final syncSession = SyncSession(
+      store: store,
+      privateDirectory: Directory(p.join(directory.path, 'sync')),
+    );
     WindowsReminders? windowsReminders;
     if (Platform.isWindows) {
       windowsReminders = WindowsReminders(directory: directory);
@@ -67,6 +74,7 @@ Future<void> main() async {
     runApp(
       DoToApp(
         store: store,
+        syncSession: syncSession,
         productivityStore: productivityStore,
         closeOnDispose: true,
         windowsReminders: windowsReminders,
@@ -143,6 +151,7 @@ class DoToApp extends StatefulWidget {
     super.key,
     required this.store,
     this.productivityStore,
+    this.syncSession,
     this.closeOnDispose = false,
     this.windowsReminders,
     this.capture,
@@ -151,6 +160,7 @@ class DoToApp extends StatefulWidget {
 
   final TaskStore store;
   final ProductivityStore? productivityStore;
+  final SyncSession? syncSession;
   final bool closeOnDispose;
   final WindowsReminders? windowsReminders;
   final GlobalCapture? capture;
@@ -188,6 +198,7 @@ class _DoToAppState extends State<DoToApp> {
         productivityStore: widget.productivityStore,
         capture: widget.capture,
         recoveryDirectory: widget.recoveryDirectory,
+        syncSession: widget.syncSession,
         paper: _paper,
         toggleTheme: () => setState(() => _paper = !_paper),
       ),
@@ -300,6 +311,7 @@ class _Home extends StatefulWidget {
     this.productivityStore,
     required this.capture,
     required this.recoveryDirectory,
+    this.syncSession,
     required this.paper,
     required this.toggleTheme,
   });
@@ -308,6 +320,7 @@ class _Home extends StatefulWidget {
   final ProductivityStore? productivityStore;
   final GlobalCapture? capture;
   final Directory? recoveryDirectory;
+  final SyncSession? syncSession;
   final bool paper;
   final VoidCallback toggleTheme;
 
@@ -359,14 +372,104 @@ class _HomeState extends State<_Home> {
     );
   }
 
-  bool get _canBackup =>
-      widget.recoveryDirectory != null &&
+  bool get _canBackup => widget.recoveryDirectory != null && _canOpenDataDialog;
+
+  bool get _canOpenDataDialog =>
       _loaded &&
       !_busy &&
       !_backupOpen &&
       !_captureOpen &&
       _draft == null &&
       (widget.capture == null || !_shortcutBusy);
+
+  Future<void> _openDataDialog({required bool sync}) async {
+    final session = widget.syncSession;
+    if (!mounted ||
+        !_canOpenDataDialog ||
+        (sync && session == null) ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    setState(() {
+      _backupOpen = true;
+      _captureOpen = true;
+    });
+    try {
+      final scaffold = _scaffold.currentState;
+      if (scaffold != null && scaffold.isDrawerOpen) scaffold.closeDrawer();
+      if (scaffold != null && scaffold.isEndDrawerOpen) {
+        scaffold.closeEndDrawer();
+      }
+      final oldReminderIds = <String>{
+        if (sync && (Platform.isAndroid || widget.reminderService != null))
+          for (final task in _tasks)
+            if (!task.deleted && !task.completed) task.id,
+      };
+      final changed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => sync
+            ? SyncDialog(session: session!)
+            : TickTickDialog(store: widget.store),
+      );
+      if (!mounted || changed != true) return;
+      ScaffoldMessenger.of(context).clearSnackBars();
+      setState(() => _backupOpen = false);
+      await _run();
+      if (!mounted || _error != null) return;
+      final activeIds = <String>{
+        for (final task in _tasks)
+          if (!task.deleted && !task.completed) task.id,
+      };
+      setState(() {
+        if (_listId != null && !_lists.any((list) => list.id == _listId)) {
+          _listId = null;
+          if (_section == _Section.custom) {
+            _section = _Section.today;
+            _plannerDate = null;
+          }
+        }
+        _selectedIds.retainAll(_tasks.map((task) => task.id));
+        if (_selectedIds.isEmpty) _selecting = false;
+      });
+      final obsoleteIds = oldReminderIds.difference(activeIds);
+      if (obsoleteIds.isEmpty) return;
+      setState(() => _busy = true);
+      var cancellationFailed = false;
+      try {
+        for (final id in obsoleteIds) {
+          if (!mounted) return;
+          try {
+            if (await _cancelTaskReminder(id) == false) {
+              cancellationFailed = true;
+            }
+          } catch (_) {
+            cancellationFailed = true;
+          }
+        }
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+      if (mounted && cancellationFailed) {
+        _notice('Не удалось отменить некоторые старые напоминания.');
+      }
+    } catch (_) {
+      if (mounted) {
+        _notice(
+          sync
+              ? 'Не удалось выполнить синхронизацию.'
+              : 'Не удалось выполнить импорт из TickTick.',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _backupOpen = false;
+          _captureOpen = false;
+        });
+      }
+    }
+  }
 
   Future<void> _openBackup() async {
     if (!_canBackup || !mounted || ModalRoute.of(context)?.isCurrent != true) {
@@ -1166,54 +1269,74 @@ class _HomeState extends State<_Home> {
                   ),
                 ),
                 for (final list in _lists) item(_Section.custom, list: list),
+                const Divider(height: 32, indent: 10, endIndent: 10),
+                if (widget.capture != null)
+                  ListTile(
+                    key: const ValueKey('capture-settings'),
+                    leading: Icon(
+                      _shortcutIssue == null
+                          ? Icons.keyboard_outlined
+                          : Icons.warning_amber_rounded,
+                    ),
+                    title: const Text('Быстрое добавление'),
+                    subtitle: Text(widget.capture!.active.label),
+                    onTap: _shortcutBusy ? null : _shortcutSettings,
+                  ),
+                ListTile(
+                  key: const ValueKey('nav-pomodoro'),
+                  leading: const Icon(Icons.timer_outlined),
+                  title: const Text('Pomodoro'),
+                  onTap: () => _openProductivity(ProductivityMode.focus),
+                ),
+                ListTile(
+                  key: const ValueKey('nav-habits'),
+                  leading: const Icon(Icons.repeat_outlined),
+                  title: const Text('Привычки'),
+                  onTap: () => _openProductivity(ProductivityMode.habits),
+                ),
+                if (widget.syncSession != null)
+                  ListTile(
+                    key: const ValueKey('sync-settings'),
+                    leading: const Icon(Icons.sync_rounded),
+                    title: const Text('Синхронизация DoTo'),
+                    enabled: _canOpenDataDialog,
+                    onTap: _canOpenDataDialog
+                        ? () => _openDataDialog(sync: true)
+                        : null,
+                  ),
+                ListTile(
+                  key: const ValueKey('ticktick-import'),
+                  leading: const Icon(Icons.file_download_outlined),
+                  title: const Text('Импорт из TickTick'),
+                  enabled: _canOpenDataDialog,
+                  onTap: _canOpenDataDialog
+                      ? () => _openDataDialog(sync: false)
+                      : null,
+                ),
+                if (widget.recoveryDirectory != null)
+                  ListTile(
+                    key: const ValueKey('backup-settings'),
+                    leading: const Icon(Icons.backup_outlined),
+                    title: const Text('Резервная копия'),
+                    subtitle: const Text(
+                      'Таймер, история Pomodoro и привычки хранятся только на этом устройстве, не синхронизируются и не входят в резервную копию задач.',
+                    ),
+                    enabled: _canBackup,
+                    onTap: _canBackup ? _openBackup : null,
+                  ),
+                ListTile(
+                  key: const ValueKey('theme-toggle'),
+                  leading: Icon(
+                    widget.paper
+                        ? Icons.dark_mode_outlined
+                        : Icons.light_mode_outlined,
+                  ),
+                  title: Text(widget.paper ? 'Графит' : 'Бумага'),
+                  onTap: widget.toggleTheme,
+                ),
+                const SizedBox(height: 12),
               ],
             ),
-          ),
-          const Divider(height: 1),
-          if (widget.capture != null)
-            ListTile(
-              key: const ValueKey('capture-settings'),
-              leading: Icon(
-                _shortcutIssue == null
-                    ? Icons.keyboard_outlined
-                    : Icons.warning_amber_rounded,
-              ),
-              title: const Text('Быстрое добавление'),
-              subtitle: Text(widget.capture!.active.label),
-              onTap: _shortcutBusy ? null : _shortcutSettings,
-            ),
-          ListTile(
-            key: const ValueKey('nav-pomodoro'),
-            leading: const Icon(Icons.timer_outlined),
-            title: const Text('Pomodoro'),
-            onTap: () => _openProductivity(ProductivityMode.focus),
-          ),
-          ListTile(
-            key: const ValueKey('nav-habits'),
-            leading: const Icon(Icons.repeat_outlined),
-            title: const Text('Привычки'),
-            onTap: () => _openProductivity(ProductivityMode.habits),
-          ),
-          if (widget.recoveryDirectory != null)
-            ListTile(
-              key: const ValueKey('backup-settings'),
-              leading: const Icon(Icons.backup_outlined),
-              title: const Text('Резервная копия'),
-              subtitle: const Text(
-                'Таймер, история Pomodoro и привычки хранятся только на этом устройстве, не синхронизируются и не входят в резервную копию задач.',
-              ),
-              enabled: _canBackup,
-              onTap: _canBackup ? _openBackup : null,
-            ),
-          ListTile(
-            key: const ValueKey('theme-toggle'),
-            leading: Icon(
-              widget.paper
-                  ? Icons.dark_mode_outlined
-                  : Icons.light_mode_outlined,
-            ),
-            title: Text(widget.paper ? 'Графит' : 'Бумага'),
-            onTap: widget.toggleTheme,
           ),
         ],
       ),

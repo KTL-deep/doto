@@ -5,6 +5,30 @@ import '../data/task_store.dart';
 import 'coordinator.dart';
 import 'revisions.dart';
 
+enum ConflictChoiceResult { resolved, stale, unavailable, busy, failed }
+
+/// Immutable review of the actual local candidate, including pending edits.
+final class SyncConflict {
+  final String datasetId;
+  final String entityType;
+  final String entityId;
+  final List<Revision> heads;
+  final List<String> headIds;
+  final Map<String, String> listNames;
+
+  SyncConflict._(
+    this.datasetId,
+    this.entityType,
+    this.entityId,
+    List<Revision> revisions,
+    Map<String, String> names,
+  ) : heads = List<Revision>.unmodifiable(revisions),
+      headIds = List<String>.unmodifiable(
+        revisions.map((revision) => revision.id).toList()..sort(),
+      ),
+      listNames = Map<String, String>.unmodifiable(names);
+}
+
 /// One adapter per local store and sync session.
 ///
 /// The caller supplies persistent dataset and device identities. Revision
@@ -39,9 +63,16 @@ final class SqliteAdapter implements LocalAdapter<RevisionGraph> {
 
   @override
   Future<LocalBundle<RevisionGraph>> load() => _exclusive(() async {
+    return (await _capture()).bundle;
+  });
+
+  Future<_Candidate> _capture({bool requireBinding = false}) async {
     final state = await store.captureSyncState();
+    if (requireBinding && state.history == null) {
+      throw StateError('Missing local dataset binding');
+    }
     final cached = _candidate;
-    if (cached != null && cached.matches(state)) return cached.bundle;
+    if (cached != null && cached.matches(state)) return cached;
     _candidate = null;
 
     final local = _Backup.read(state.backup);
@@ -150,8 +181,132 @@ final class SqliteAdapter implements LocalAdapter<RevisionGraph> {
     _validateGraph(graph);
     final candidate = _Candidate(state, graph, local.version);
     _candidate = candidate;
-    return candidate.bundle;
+    return candidate;
+  }
+
+  bool _isConflict(List<Revision> heads) {
+    final visible = _visible(heads);
+    return visible != null &&
+        heads.any(
+          (head) =>
+              head.deleted != visible.deleted ||
+              (!head.deleted && !_equal(head.payload, visible.payload)),
+        );
+  }
+
+  Future<List<SyncConflict>> inspectConflicts() => _exclusive(() async {
+    final candidate = await _capture(requireBinding: true);
+    final graph = candidate.graph;
+    final projected = _project(graph);
+    final names = <String, String>{
+      for (final entry in projected.lists.entries)
+        entry.key: entry.value['name'] as String,
+    };
+    final conflicts = <SyncConflict>[];
+    for (final type in const ['list', 'task']) {
+      final ids =
+          graph.revisions.values
+              .where((revision) => revision.entityType == type)
+              .map((revision) => revision.entityId)
+              .toSet()
+              .toList()
+            ..sort();
+      for (final id in ids) {
+        final heads = graph.heads(type, id);
+        if (!_isConflict(heads)) continue;
+        conflicts.add(SyncConflict._(datasetId, type, id, heads, names));
+      }
+    }
+    return List<SyncConflict>.unmodifiable(conflicts);
   });
+
+  Future<ConflictChoiceResult> chooseConflict({
+    required String entityType,
+    required String entityId,
+    required String selectedRevisionId,
+    required List<String> expectedHeadIds,
+  }) {
+    final expected = List<String>.unmodifiable(expectedHeadIds);
+    return _exclusive(() async {
+      // Reconstruct pending edits from this exact capture. Never resolve
+      // against persisted history alone or a previously displayed graph.
+      final candidate = await _capture(requireBinding: true);
+      final graph = candidate.graph;
+      if (entityType != 'task' && entityType != 'list') {
+        return ConflictChoiceResult.stale;
+      }
+      final heads = graph.heads(entityType, entityId);
+      final parents = heads.map((head) => head.id).toList()..sort();
+      if (!_isConflict(heads) ||
+          !_equal(expected, parents) ||
+          !parents.contains(selectedRevisionId)) {
+        return ConflictChoiceResult.stale;
+      }
+      final chosen = graph.revisions[selectedRevisionId]!;
+      var createdAt = DateTime.utc(1970);
+      for (final head in heads) {
+        final time = head.createdAt.toUtc();
+        if (!time.isBefore(createdAt)) {
+          createdAt = time.add(const Duration(microseconds: 1));
+        }
+      }
+      final content = <String, Object?>{
+        'entityType': entityType,
+        'entityId': entityId,
+        'parents': parents,
+        'deviceId': deviceId,
+        'createdAt': createdAt.toIso8601String(),
+        'deleted': chosen.deleted,
+        'payload': chosen.payload,
+      };
+      final id = _revisionUuid({'datasetId': datasetId, ...content});
+      if (graph.revisions.containsKey(id)) {
+        throw const FormatException('Duplicate resolution identity');
+      }
+      final resolved = _readGraph(datasetId, [
+        for (final revision in graph.revisions.values) revision.toJson(),
+        {'id': id, ...content},
+      ]);
+      _validateGraph(resolved);
+      final remaining = resolved.heads(entityType, entityId);
+      if (remaining.length != 1 ||
+          remaining.single.id != id ||
+          !_equal(remaining.single.parents, parents)) {
+        throw StateError('Resolution did not consume every head');
+      }
+      // A pending edit on another conflicted entity may be a non-visible
+      // head. Refuse a projection that would overwrite that local edit.
+      final local = _Backup.read(candidate.state.backup);
+      final replacement = _project(resolved);
+      for (final key in {...local.lists.keys, ...replacement.lists.keys}) {
+        if (entityType == 'list' && key == entityId) continue;
+        if (!_equal(local.lists[key], replacement.lists[key])) {
+          return ConflictChoiceResult.stale;
+        }
+      }
+      for (final key in {...local.tasks.keys, ...replacement.tasks.keys}) {
+        if (entityType == 'task' && key == entityId) continue;
+        final before = local.tasks[key];
+        final after = replacement.tasks[key];
+        // A physically removed task can be represented by its tombstone.
+        if (before == null && after?['deleted'] == 1) continue;
+        final expectedRow = before == null
+            ? null
+            : _recover(before, replacement.lists);
+        if (!_equal(expectedRow, after)) {
+          return ConflictChoiceResult.stale;
+        }
+      }
+      final applied = await _applyCandidate(
+        candidate.state.generation,
+        resolved,
+        candidate.state.confirmedIds,
+      );
+      return applied
+          ? ConflictChoiceResult.resolved
+          : ConflictChoiceResult.stale;
+    });
+  }
 
   /// Commit only a union containing every revision returned by load().
   /// TaskStore owns recovery verification and the transactional CAS.
@@ -160,7 +315,15 @@ final class SqliteAdapter implements LocalAdapter<RevisionGraph> {
     int expectedGeneration,
     RevisionGraph graph,
     Set<String> confirmedIds,
-  ) => _exclusive(() async {
+  ) => _exclusive(
+    () => _applyCandidate(expectedGeneration, graph, confirmedIds),
+  );
+
+  Future<bool> _applyCandidate(
+    int expectedGeneration,
+    RevisionGraph graph,
+    Set<String> confirmedIds,
+  ) async {
     final candidate = _candidate;
     if (candidate == null || candidate.state.generation != expectedGeneration) {
       return false;
@@ -197,7 +360,7 @@ final class SqliteAdapter implements LocalAdapter<RevisionGraph> {
       }
       rethrow;
     }
-  });
+  }
 
   void _validateGraph(RevisionGraph graph) {
     if (graph.datasetId != datasetId) {

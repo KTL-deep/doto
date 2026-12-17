@@ -40,7 +40,7 @@ bool ValidBackupUtf8(const std::string& text) {
                              static_cast<int>(text.size()), nullptr, 0) > 0;
 }
 
-HRESULT ChooseBackup(HWND owner, bool saving, fs::path& path) {
+HRESULT ChooseBackup(HWND owner, bool saving, bool csv, fs::path& path) {
   ComPtr<IFileDialog> dialog;
   if (saving) {
     ComPtr<IFileSaveDialog> save;
@@ -55,7 +55,9 @@ HRESULT ChooseBackup(HWND owner, bool saving, fs::path& path) {
     if (FAILED(hr)) return hr;
     dialog = open;
   }
-  const COMDLG_FILTERSPEC filter[] = {{L"JSON backup (*.json)", L"*.json"}};
+  const COMDLG_FILTERSPEC json_filter[] = {{L"JSON backup (*.json)", L"*.json"}};
+  const COMDLG_FILTERSPEC csv_filter[] = {{L"TickTick CSV (*.csv)", L"*.csv"}};
+  const COMDLG_FILTERSPEC* filter = csv ? csv_filter : json_filter;
   FILEOPENDIALOGOPTIONS options = 0;
   HRESULT hr = dialog->GetOptions(&options);
   if (FAILED(hr)) return hr;
@@ -65,7 +67,7 @@ HRESULT ChooseBackup(HWND owner, bool saving, fs::path& path) {
                     : FOS_FILEMUSTEXIST;
   if (FAILED(hr = dialog->SetOptions(options))) return hr;
   if (FAILED(hr = dialog->SetFileTypes(1, filter))) return hr;
-  if (FAILED(hr = dialog->SetDefaultExtension(L"json"))) return hr;
+  if (FAILED(hr = dialog->SetDefaultExtension(csv ? L"csv" : L"json"))) return hr;
   if (saving && FAILED(hr = dialog->SetFileName(L"DoTo-backup.json"))) return hr;
   hr = dialog->Show(owner);
   if (FAILED(hr)) return hr;
@@ -79,13 +81,13 @@ HRESULT ChooseBackup(HWND owner, bool saving, fs::path& path) {
   return S_OK;
 }
 
-bool IsLocalBackup(const fs::path& path) {
+bool IsLocalBackup(const fs::path& path, bool csv) {
   const auto& text = path.native();
   if (text.size() < 4 || text[1] != L':' || text[2] != L'\\' ||
       text.find(L':', 2) != std::wstring::npos ||
       !((text[0] >= L'A' && text[0] <= L'Z') ||
         (text[0] >= L'a' && text[0] <= L'z')) ||
-      _wcsicmp(path.extension().c_str(), L".json") != 0) return false;
+      _wcsicmp(path.extension().c_str(), csv ? L".csv" : L".json") != 0) return false;
   const UINT drive = GetDriveTypeW(path.root_path().c_str());
   if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE &&
       drive != DRIVE_RAMDISK) return false;
@@ -160,7 +162,8 @@ bool WriteBackup(const fs::path& path, const std::string& text) {
 void RunBackup(HWND owner, const flutter::MethodCall<BackupValue>& call,
                BackupResult& result) {
   const bool saving = call.method_name() == "save";
-  if (!saving && call.method_name() != "read") {
+  const bool csv = call.method_name() == "readCsv";
+  if (!saving && !csv && call.method_name() != "read") {
     result.NotImplemented();
     return;
   }
@@ -181,7 +184,7 @@ void RunBackup(HWND owner, const flutter::MethodCall<BackupValue>& call,
     }
   }
   fs::path path;
-  const HRESULT hr = ChooseBackup(owner, saving, path);
+  const HRESULT hr = ChooseBackup(owner, saving, csv, path);
   if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
     if (saving) result.Success(BackupValue(false));
     else result.Success();
@@ -191,8 +194,9 @@ void RunBackup(HWND owner, const flutter::MethodCall<BackupValue>& call,
     result.Error("dialog_error", "Cannot open backup dialog");
     return;
   }
-  if (!IsLocalBackup(path)) {
-    result.Error("invalid_selection", "Select a local JSON file");
+  if (!IsLocalBackup(path, csv)) {
+    result.Error("invalid_selection", csv ? "Select a local CSV file"
+                                          : "Select a local JSON file");
     return;
   }
   if (saving) {

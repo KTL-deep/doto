@@ -4,6 +4,28 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val signingEnv = listOf(
+    "DOTO_SIGNING_STORE",
+    "DOTO_SIGNING_STORE_PASSWORD",
+    "DOTO_SIGNING_KEY_ALIAS",
+    "DOTO_SIGNING_KEY_PASSWORD"
+).associateWith { System.getenv(it) }
+val missingSigning = signingEnv.filterValues { it.isNullOrBlank() }.keys.toList()
+
+val checkReleaseSigning = tasks.register("checkReleaseSigning") {
+    doLast {
+        if (missingSigning.isNotEmpty()) {
+            throw GradleException("Missing release signing environment variables: ${missingSigning.joinToString()}")
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name in setOf("preReleaseBuild", "packageRelease", "packageReleaseBundle", "signReleaseBundle", "assembleRelease", "bundleRelease")) {
+        dependsOn(checkReleaseSigning)
+    }
+}
+
 android {
     namespace = "com.ktldeep.doto"
     compileSdk = flutter.compileSdkVersion
@@ -25,11 +47,20 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (missingSigning.isEmpty()) {
+            create("release") {
+                storeFile = file(signingEnv.getValue("DOTO_SIGNING_STORE")!!)
+                storePassword = signingEnv.getValue("DOTO_SIGNING_STORE_PASSWORD")
+                keyAlias = signingEnv.getValue("DOTO_SIGNING_KEY_ALIAS")
+                keyPassword = signingEnv.getValue("DOTO_SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 }

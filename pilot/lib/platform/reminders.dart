@@ -28,8 +28,7 @@ typedef ReminderPermissions = ({
 /// A rejected replacement leaves the previous schedule unchanged.
 /// Call cancel when completing, trashing or clearing a task reminder.
 class PlatformReminderService {
-  const PlatformReminderService({WindowsReminders? windows})
-    : _windows = windows;
+  const PlatformReminderService({this._windows});
 
   final WindowsReminders? _windows;
 

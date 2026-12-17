@@ -23,6 +23,9 @@ class _Picker implements BackupFiles {
   }
 
   @override
+  Future<String?> readCsv() => throw UnimplementedError();
+
+  @override
   Future<bool> save(String text) async {
     if (acceptSave) saved = text;
     return acceptSave;
