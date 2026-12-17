@@ -8,6 +8,7 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show DatabaseFactory, databaseFactoryFfi, sqfliteFfiInit;
 
+import 'productivity/store.dart';
 import 'data/task_store.dart';
 import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
@@ -15,6 +16,7 @@ import 'platform/global_capture.dart';
 import 'platform/reminders.dart';
 import 'ui/backup_dialog.dart';
 import 'ui/day_planner.dart';
+import 'ui/productivity.dart';
 import 'ui/reminder_dialog.dart';
 
 Future<void> main() async {
@@ -42,9 +44,19 @@ Future<void> main() async {
       factory,
       p.join(directory.path, 'doto.sqlite'),
     );
+    ProductivityStore? productivityStore;
+    try {
+      productivityStore = await ProductivityStore.open(
+        factory,
+        p.join(directory.path, 'productivity.sqlite'),
+      );
+    } catch (_) {
+      debugPrint('Не удалось открыть базу продуктивности.');
+    }
     runApp(
       DoToApp(
         store: store,
+        productivityStore: productivityStore,
         closeOnDispose: true,
         recoveryDirectory: Directory(p.join(directory.path, 'recovery')),
         capture: Platform.isWindows
@@ -118,12 +130,14 @@ class DoToApp extends StatefulWidget {
   const DoToApp({
     super.key,
     required this.store,
+    this.productivityStore,
     this.closeOnDispose = false,
     this.capture,
     this.recoveryDirectory,
   });
 
   final TaskStore store;
+  final ProductivityStore? productivityStore;
   final bool closeOnDispose;
   final GlobalCapture? capture;
   final Directory? recoveryDirectory;
@@ -138,6 +152,7 @@ class _DoToAppState extends State<DoToApp> {
   @override
   void dispose() {
     if (widget.closeOnDispose) {
+      unawaited(widget.productivityStore?.close());
       widget.store.close();
     }
     super.dispose();
@@ -152,6 +167,7 @@ class _DoToAppState extends State<DoToApp> {
       themeAnimationDuration: Duration.zero,
       home: _Home(
         store: widget.store,
+        productivityStore: widget.productivityStore,
         capture: widget.capture,
         recoveryDirectory: widget.recoveryDirectory,
         paper: _paper,
@@ -255,6 +271,7 @@ class _Draft {
 class _Home extends StatefulWidget {
   const _Home({
     required this.store,
+    this.productivityStore,
     required this.capture,
     required this.recoveryDirectory,
     required this.paper,
@@ -262,6 +279,7 @@ class _Home extends StatefulWidget {
   });
 
   final TaskStore store;
+  final ProductivityStore? productivityStore;
   final GlobalCapture? capture;
   final Directory? recoveryDirectory;
   final bool paper;
@@ -290,6 +308,28 @@ class _HomeState extends State<_Home> {
   bool _captureOpen = false;
   bool _backupOpen = false;
   String? _shortcutIssue;
+
+  void _openProductivity(ProductivityMode mode) {
+    _scaffold.currentState?.closeDrawer();
+    final store = widget.productivityStore;
+    final title = mode == ProductivityMode.focus ? 'Pomodoro' : 'Привычки';
+    if (store == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Раздел «$title» временно недоступен.')),
+      );
+      return;
+    }
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: Text(title)),
+          body: SafeArea(
+            child: ProductivityScreen(store: store, mode: mode),
+          ),
+        ),
+      ),
+    );
+  }
 
   bool get _canBackup =>
       widget.recoveryDirectory != null &&
@@ -1069,11 +1109,26 @@ class _HomeState extends State<_Home> {
               subtitle: Text(widget.capture!.active.label),
               onTap: _shortcutBusy ? null : _shortcutSettings,
             ),
+          ListTile(
+            key: const ValueKey('nav-pomodoro'),
+            leading: const Icon(Icons.timer_outlined),
+            title: const Text('Pomodoro'),
+            onTap: () => _openProductivity(ProductivityMode.focus),
+          ),
+          ListTile(
+            key: const ValueKey('nav-habits'),
+            leading: const Icon(Icons.repeat_outlined),
+            title: const Text('Привычки'),
+            onTap: () => _openProductivity(ProductivityMode.habits),
+          ),
           if (widget.recoveryDirectory != null)
             ListTile(
               key: const ValueKey('backup-settings'),
               leading: const Icon(Icons.backup_outlined),
               title: const Text('Резервная копия'),
+              subtitle: const Text(
+                'Таймер, история Pomodoro и привычки хранятся только на этом устройстве, не синхронизируются и не входят в резервную копию задач.',
+              ),
               enabled: _canBackup,
               onTap: _canBackup ? _openBackup : null,
             ),

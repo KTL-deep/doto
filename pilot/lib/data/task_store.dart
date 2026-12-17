@@ -4,6 +4,9 @@ import 'dart:math';
 import 'package:sqflite_common/sqlite_api.dart';
 
 import '../domain/tasks.dart';
+import '../sync/revisions.dart';
+
+part 'task_store_sync.dart';
 
 class BackupSummary {
   final int tasks;
@@ -13,7 +16,7 @@ class BackupSummary {
 }
 
 class TaskStore {
-  static const int _schemaVersion = 1;
+  static const int _schemaVersion = 2;
   static final Random _random = Random.secure();
   static final RegExp _datePattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
   static const Set<String> _recurrences = <String>{
@@ -66,6 +69,10 @@ class TaskStore {
           await db.execute(
             'CREATE INDEX tasks_created_idx ON tasks(created_at)',
           );
+          await _SyncMetadata.create(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) await _SyncMetadata.create(db);
         },
       ),
     );
@@ -74,40 +81,68 @@ class TaskStore {
 
   Future<void> close() => _db.close();
 
+  /// Captures the projection and sync metadata in one SQLite snapshot.
+  Future<TaskSyncState> captureSyncState() =>
+      _db.transaction<TaskSyncState>(_SyncMetadata.capture);
+
+  /// Returns false without writing when the captured state is stale.
+  /// Recovery must finish verification before returning and must not re-enter
+  /// this database while the transaction is active.
+  Future<bool> applySyncState({
+    required TaskSyncState expected,
+    required String newHistory,
+    required Set<String> confirmedIds,
+    required String replacementBackup,
+    required Future<void> Function(String currentBackup) saveVerifiedRecovery,
+  }) {
+    final ids = Set<String>.unmodifiable(confirmedIds);
+    return _db.transaction<bool>(
+      (txn) => _SyncMetadata.apply(
+        txn,
+        expected: expected,
+        newHistory: newHistory,
+        confirmedIds: ids,
+        replacementBackup: replacementBackup,
+        saveVerifiedRecovery: saveVerifiedRecovery,
+      ),
+    );
+  }
+
   /// Reads both tables from one SQLite snapshot, including trash and history.
   /// Version 1 uses the database column names and a JSON array for tags.
-  Future<String> exportBackup() async {
-    final snapshot = await _db.transaction<Map<String, Object?>>((txn) async {
-      final lists = await txn.query(
-        'task_lists',
-        orderBy: 'rowid',
-        limit: _Backup.maxLists + 1,
-      );
-      final tasks = await txn.query(
-        'tasks',
-        orderBy: 'rowid',
-        limit: _Backup.maxTasks + 1,
-      );
-      if (lists.length > _Backup.maxLists || tasks.length > _Backup.maxTasks) {
-        throw const FormatException('Too many records for a backup');
-      }
-      return <String, Object?>{
-        'magic': _Backup.magic,
-        'version': _Backup.version,
-        'lists': lists,
-        'tasks': <Map<String, Object?>>[
-          for (final row in tasks)
-            <String, Object?>{
-              ...row,
-              'tags': jsonDecode(row['tags'] as String),
-            },
-        ],
-      };
-    });
+  Future<String> exportBackup() => _db.transaction<String>(_exportBackup);
+
+  static Future<String> _exportBackup(Transaction txn) async {
+    final snapshot = await _backupSnapshot(txn);
     final output = jsonEncode(snapshot);
     // Never return a snapshot that this version cannot restore.
     _Backup.decode(output);
     return output;
+  }
+
+  static Future<Map<String, Object?>> _backupSnapshot(Transaction txn) async {
+    final lists = await txn.query(
+      'task_lists',
+      orderBy: 'rowid',
+      limit: _Backup.maxLists + 1,
+    );
+    final tasks = await txn.query(
+      'tasks',
+      orderBy: 'rowid',
+      limit: _Backup.maxTasks + 1,
+    );
+    if (lists.length > _Backup.maxLists || tasks.length > _Backup.maxTasks) {
+      throw const FormatException('Too many records for a backup');
+    }
+    return <String, Object?>{
+      'magic': _Backup.magic,
+      'version': _Backup.version,
+      'lists': lists,
+      'tasks': <Map<String, Object?>>[
+        for (final row in tasks)
+          <String, Object?>{...row, 'tags': jsonDecode(row['tags'] as String)},
+      ],
+    };
   }
 
   /// Validates the entire snapshot on every call. Preview never writes.
@@ -123,47 +158,49 @@ class TaskStore {
     );
     if (!apply) return summary;
 
-    await _db.transaction<void>((txn) async {
-      // Delete all self-referencing rows in one statement. Foreign keys stay on.
-      await txn.delete('tasks');
-      await txn.delete('task_lists');
-
-      final inserts = txn.batch();
-      for (final row in backup.lists) {
-        inserts.insert('task_lists', row);
-      }
-      // Preserve row ordering even when a successor precedes its parent in JSON.
-      for (final row in backup.tasks) {
-        inserts.insert('tasks', <String, Object?>{
-          ...row,
-          'occurrence_root': null,
-          'predecessor_id': null,
-        });
-      }
-      await inserts.commit(noResult: true);
-
-      final links = txn.batch();
-      for (final row in backup.tasks) {
-        if (row['predecessor_id'] == null) continue;
-        links.update(
-          'tasks',
-          <String, Object?>{
-            'occurrence_root': row['occurrence_root'],
-            'predecessor_id': row['predecessor_id'],
-          },
-          where: 'id = ?',
-          whereArgs: <Object?>[row['id']],
-        );
-      }
-      await links.commit(noResult: true);
-
-      if ((await txn.rawQuery('PRAGMA foreign_key_check')).isNotEmpty) {
-        throw StateError('Restored foreign keys are inconsistent');
-      }
-      await _verifyRows(txn, 'task_lists', backup.lists);
-      await _verifyRows(txn, 'tasks', backup.tasks);
-    });
+    await _db.transaction<void>((txn) => _replaceBackup(txn, backup));
     return summary;
+  }
+
+  static Future<void> _replaceBackup(Transaction txn, _Backup backup) async {
+    // Delete all self-referencing rows in one statement. Foreign keys stay on.
+    await txn.delete('tasks');
+    await txn.delete('task_lists');
+
+    final inserts = txn.batch();
+    for (final row in backup.lists) {
+      inserts.insert('task_lists', row);
+    }
+    // Preserve row ordering even when a successor precedes its parent in JSON.
+    for (final row in backup.tasks) {
+      inserts.insert('tasks', <String, Object?>{
+        ...row,
+        'occurrence_root': null,
+        'predecessor_id': null,
+      });
+    }
+    await inserts.commit(noResult: true);
+
+    final links = txn.batch();
+    for (final row in backup.tasks) {
+      if (row['predecessor_id'] == null) continue;
+      links.update(
+        'tasks',
+        <String, Object?>{
+          'occurrence_root': row['occurrence_root'],
+          'predecessor_id': row['predecessor_id'],
+        },
+        where: 'id = ?',
+        whereArgs: <Object?>[row['id']],
+      );
+    }
+    await links.commit(noResult: true);
+
+    if ((await txn.rawQuery('PRAGMA foreign_key_check')).isNotEmpty) {
+      throw StateError('Restored foreign keys are inconsistent');
+    }
+    await _verifyRows(txn, 'task_lists', backup.lists);
+    await _verifyRows(txn, 'tasks', backup.tasks);
   }
 
   static Future<void> _verifyRows(
