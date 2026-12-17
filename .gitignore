@@ -83,3 +83,6 @@ logs/
 
 # Native DoTo Dart sources (the legacy Python ignore also names lib/)
 !/pilot/lib/
+
+# Keep the Windows runner fragment needed by Flutter's CMake build.
+!/pilot/windows/runner/runner.exe.manifest
