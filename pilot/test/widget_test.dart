@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -6,6 +8,24 @@ import 'package:doto/data/task_store.dart';
 import 'package:doto/main.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const reminders = MethodChannel('com.ktldeep.doto/reminders');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  setUp(() {
+    messenger.setMockMethodCallHandler(reminders, (call) {
+      if (call.method == 'cancel') {
+        return SynchronousFuture<Object?>(const {'status': 'cancelled'});
+      }
+      throw MissingPluginException();
+    });
+  });
+
+  tearDown(() {
+    messenger.setMockMethodCallHandler(reminders, null);
+  });
+
   for (final size in const [Size(390, 844), Size(1280, 800)]) {
     final mobile = size.width < 900;
     testWidgets(

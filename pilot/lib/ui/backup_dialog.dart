@@ -12,11 +12,13 @@ class BackupDialog extends StatefulWidget {
     super.key,
     required this.store,
     required this.recoveryDirectory,
+    this.android = false,
     this.files = const BackupFiles(),
   });
 
   final TaskStore store;
   final Directory recoveryDirectory;
+  final bool android;
   final BackupFiles files;
 
   @override
@@ -145,6 +147,12 @@ class _BackupDialogState extends State<BackupDialog> {
                 const Text(
                   'Все текущие задачи и списки будут заменены данными из файла. Перед заменой DoTo сохранит копию текущих данных в папке восстановления приложения.',
                 ),
+                if (widget.android) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Напоминания хранятся только на этом устройстве. При замене данных DoTo отменит напоминания для текущих задач.',
+                  ),
+                ],
               ] else ...[
                 const Text(
                   'Сохраните задачи и списки в файл или выберите ранее созданную копию.',

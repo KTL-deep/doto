@@ -12,8 +12,10 @@ import 'data/task_store.dart';
 import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
 import 'platform/global_capture.dart';
+import 'platform/reminders.dart';
 import 'ui/backup_dialog.dart';
 import 'ui/day_planner.dart';
+import 'ui/reminder_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -312,15 +314,18 @@ class _HomeState extends State<_Home> {
       if (scaffold != null && scaffold.isEndDrawerOpen) {
         scaffold.closeEndDrawer();
       }
+      final android = Platform.isAndroid;
       final restored = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
         builder: (_) => BackupDialog(
+          android: android,
           store: widget.store,
           recoveryDirectory: widget.recoveryDirectory!,
         ),
       );
       if (!mounted || restored != true) return;
+      final oldTaskIds = _tasks.map((task) => task.id).toSet();
       ScaffoldMessenger.of(context).clearSnackBars();
       setState(() {
         _listId = null;
@@ -329,6 +334,21 @@ class _HomeState extends State<_Home> {
         _busy = true;
         _error = null;
       });
+      var cancellationFailed = false;
+      if (android) {
+        for (final id in oldTaskIds) {
+          try {
+            final cancellation = _cancelTaskReminder(id);
+            if ((await cancellation) == false) cancellationFailed = true;
+          } catch (_) {
+            cancellationFailed = true;
+          }
+        }
+      }
+      if (!mounted) return;
+      final reminderWarning = cancellationFailed
+          ? ' Не удалось отменить некоторые старые напоминания.'
+          : '';
       try {
         final tasks = await widget.store.tasks();
         final lists = await widget.store.lists();
@@ -338,7 +358,7 @@ class _HomeState extends State<_Home> {
           _lists = lists;
           _loaded = true;
         });
-        _notice('Данные восстановлены.');
+        _notice('Данные восстановлены.$reminderWarning');
       } catch (_) {
         if (mounted) {
           setState(() {
@@ -346,7 +366,7 @@ class _HomeState extends State<_Home> {
             _lists = <TaskListEntry>[];
             _loaded = false;
             _error =
-                'Данные восстановлены, но не удалось обновить список задач.';
+                'Данные восстановлены, но не удалось обновить список задач.$reminderWarning';
           });
         }
       } finally {
@@ -745,12 +765,37 @@ class _HomeState extends State<_Home> {
     );
   }
 
-  Future<void> _complete(TaskEntry task, bool value, {bool offerUndo = true}) {
-    return _run(
-      write: () async {
-        await widget.store.setCompleted(task.id, value);
-      },
+  Future<bool> _cancelTaskReminder(String id) async {
+    if (!androidRemindersAvailable) return true;
+    try {
+      return await const PlatformReminderService().cancel(id) ==
+          ReminderStatus.cancelled;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _showReminderCancellationError() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Задача сохранена, но отмену напоминания подтвердить не удалось.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _complete(
+    TaskEntry task,
+    bool value, {
+    bool offerUndo = true,
+  }) async {
+    var written = false;
+    await _run(
+      write: () => widget.store.setCompleted(task.id, value),
       onWritten: () {
+        written = true;
         if (_draft?.original?.id == task.id) _draft = null;
       },
       message: offerUndo
@@ -758,14 +803,24 @@ class _HomeState extends State<_Home> {
           : null,
       undo: offerUndo ? () => _complete(task, !value, offerUndo: false) : null,
     );
+    if (written && value) unawaited(_cancelAfterWrite(task));
   }
 
-  Future<void> _delete(TaskEntry task, bool value, {bool offerUndo = true}) {
-    return _run(
-      write: () async {
-        await widget.store.setDeleted(task.id, value);
-      },
+  Future<void> _cancelAfterWrite(TaskEntry task) async {
+    final cancelled = await _cancelTaskReminder(task.id);
+    if (mounted && !cancelled) _showReminderCancellationError();
+  }
+
+  Future<void> _delete(
+    TaskEntry task,
+    bool value, {
+    bool offerUndo = true,
+  }) async {
+    var written = false;
+    await _run(
+      write: () => widget.store.setDeleted(task.id, value),
       onWritten: () {
+        written = true;
         if (_draft?.original?.id == task.id) _draft = null;
       },
       message: offerUndo
@@ -773,6 +828,7 @@ class _HomeState extends State<_Home> {
           : null,
       undo: offerUndo ? () => _delete(task, !value, offerUndo: false) : null,
     );
+    if (written && value) unawaited(_cancelAfterWrite(task));
   }
 
   Future<void> _addList() async {
@@ -1526,7 +1582,43 @@ class _Editor extends StatefulWidget {
   final VoidCallback onSave;
 
   @override
-  State<_Editor> createState() => _EditorState();
+  State<_Editor> createState() => _ReminderEditorState();
+}
+
+class _ReminderEditorState extends _EditorState {
+  @override
+  Widget build(BuildContext context) {
+    final editor = super.build(context);
+    final task = draft.original;
+    if (!androidRemindersAvailable ||
+        task == null ||
+        task.completed ||
+        task.deleted) {
+      return editor;
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: IconButton(
+            key: const ValueKey('task-reminder'),
+            tooltip: 'Напоминание',
+            icon: const Icon(Icons.notifications_outlined),
+            onPressed: () => showReminderDialog(
+              context,
+              id: task.id,
+              title: task.title,
+              date: draft.date,
+              minutes: draft.minutes,
+            ),
+          ),
+        ),
+        Flexible(child: editor),
+      ],
+    );
+  }
 }
 
 class _EditorState extends State<_Editor> {
