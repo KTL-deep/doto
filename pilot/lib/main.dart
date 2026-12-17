@@ -9,6 +9,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
 import 'data/task_store.dart';
 import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
+import 'ui/day_planner.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -184,7 +185,6 @@ const _recurrences = <String, String>{
   'daily': 'Каждый день',
   'weekly': 'Каждую неделю',
   'monthly': 'Каждый месяц',
-  'yearly': 'Каждый год',
 };
 
 class _Draft {
@@ -247,6 +247,7 @@ class _HomeState extends State<_Home> {
   List<TaskEntry> _tasks = <TaskEntry>[];
   List<TaskListEntry> _lists = <TaskListEntry>[];
   _Section _section = _Section.today;
+  DateTime? _plannerDate;
   String? _listId;
   _Draft? _draft;
   bool _searching = false;
@@ -324,16 +325,19 @@ class _HomeState extends State<_Home> {
     return null;
   }
 
-  String get _heading => _section == _Section.custom
+  String get _heading => _plannerDate != null
+      ? 'План дня'
+      : _section == _Section.custom
       ? _listName(_listId) ?? 'Список'
       : _section.label;
 
-  void _select(_Section section, [String? id]) {
+  void _select(_Section? section, [String? id]) {
     if (_busy) return;
     _scaffold.currentState?.closeDrawer();
     FocusScope.of(context).unfocus();
     setState(() {
-      _section = section;
+      _plannerDate = section == null ? DateTime.now() : null;
+      _section = section ?? _Section.all;
       _listId = id;
       _draft = null;
       _searching = false;
@@ -596,13 +600,17 @@ class _HomeState extends State<_Home> {
   Widget _navigation(String today) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    Widget item(_Section section, {TaskListEntry? list}) {
-      final selected = _section == section && _listId == list?.id;
-      final count = _tasks
-          .where((task) => _matches(task, section, today, list?.id))
-          .length;
+    Widget item(_Section? section, {TaskListEntry? list}) {
+      final selected = _plannerDate != null
+          ? section == null
+          : _section == section && _listId == list?.id;
+      final count = section == null
+          ? 0
+          : _tasks
+                .where((task) => _matches(task, section, today, list?.id))
+                .length;
       return ListTile(
-        key: ValueKey('nav-${list?.id ?? section.name}'),
+        key: ValueKey('nav-${list?.id ?? section?.name ?? 'planner'}'),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         selected: selected,
         selectedColor: colors.primary,
@@ -610,9 +618,9 @@ class _HomeState extends State<_Home> {
         contentPadding: const EdgeInsets.only(left: 12, right: 8),
         horizontalTitleGap: 10,
         minLeadingWidth: 22,
-        leading: Icon(section.icon, size: 21),
+        leading: Icon(section?.icon ?? Icons.calendar_month_outlined, size: 21),
         title: Text(
-          list?.name ?? section.label,
+          list?.name ?? section?.label ?? 'План дня',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
@@ -660,8 +668,10 @@ class _HomeState extends State<_Home> {
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               children: [
-                for (final section in _Section.values)
+                for (final section in _Section.values) ...[
                   if (section != _Section.custom) item(section),
+                  if (section == _Section.today) item(null),
+                ],
                 const Divider(height: 32, indent: 10, endIndent: 10),
                 Padding(
                   padding: const EdgeInsets.only(left: 12),
@@ -1013,8 +1023,28 @@ class _HomeState extends State<_Home> {
             ),
           ),
         const Divider(height: 1),
-        Expanded(child: _checklist(tasks)),
-        if (_section != _Section.completed && _section != _Section.trash) ...[
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            child: SizedBox.expand(
+              key: ValueKey(_plannerDate != null),
+              child: _plannerDate == null
+                  ? _checklist(tasks)
+                  : DayPlanner(
+                      tasks: tasks,
+                      initialDate: _plannerDate!,
+                      onOpen: (task) => _open(_Draft.edit(task)),
+                      onAdd: (date) =>
+                          _open(_Draft(title: '', date: _day(date))),
+                    ),
+            ),
+          ),
+        ),
+        if (_plannerDate == null &&
+            _section != _Section.completed &&
+            _section != _Section.trash) ...[
           const Divider(height: 1),
           _composer(),
         ],
@@ -1134,9 +1164,17 @@ class _HomeState extends State<_Home> {
                             ),
                           ],
                         )
-                      : editing
-                      ? _details(false)
-                      : _middle(false, today),
+                      : Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Visibility(
+                              visible: !editing,
+                              maintainState: _plannerDate != null,
+                              child: _middle(false, today),
+                            ),
+                            if (editing) _details(false),
+                          ],
+                        ),
                 ),
               ),
             ],

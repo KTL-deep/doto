@@ -80,3 +80,6 @@ Desktop.ini
 # Logs
 *.log
 logs/
+
+# Native DoTo Dart sources (the legacy Python ignore also names lib/)
+!/pilot/lib/
