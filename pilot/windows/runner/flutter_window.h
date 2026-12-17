@@ -32,6 +32,9 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> backup_channel_;
+  bool backup_busy_ = false;
+
   void ResetCapture();
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> capture_channel_;
   HWND capture_window_ = nullptr;

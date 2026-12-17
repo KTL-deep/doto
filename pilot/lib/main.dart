@@ -12,6 +12,7 @@ import 'data/task_store.dart';
 import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
 import 'platform/global_capture.dart';
+import 'ui/backup_dialog.dart';
 import 'ui/day_planner.dart';
 
 Future<void> main() async {
@@ -43,6 +44,7 @@ Future<void> main() async {
       DoToApp(
         store: store,
         closeOnDispose: true,
+        recoveryDirectory: Directory(p.join(directory.path, 'recovery')),
         capture: Platform.isWindows
             ? GlobalCapture(
                 preferences: File(p.join(directory.path, 'shortcut.txt')),
@@ -116,11 +118,13 @@ class DoToApp extends StatefulWidget {
     required this.store,
     this.closeOnDispose = false,
     this.capture,
+    this.recoveryDirectory,
   });
 
   final TaskStore store;
   final bool closeOnDispose;
   final GlobalCapture? capture;
+  final Directory? recoveryDirectory;
 
   @override
   State<DoToApp> createState() => _DoToAppState();
@@ -147,6 +151,7 @@ class _DoToAppState extends State<DoToApp> {
       home: _Home(
         store: widget.store,
         capture: widget.capture,
+        recoveryDirectory: widget.recoveryDirectory,
         paper: _paper,
         toggleTheme: () => setState(() => _paper = !_paper),
       ),
@@ -249,12 +254,14 @@ class _Home extends StatefulWidget {
   const _Home({
     required this.store,
     required this.capture,
+    required this.recoveryDirectory,
     required this.paper,
     required this.toggleTheme,
   });
 
   final TaskStore store;
   final GlobalCapture? capture;
+  final Directory? recoveryDirectory;
   final bool paper;
   final VoidCallback toggleTheme;
 
@@ -279,7 +286,81 @@ class _HomeState extends State<_Home> {
 
   bool _shortcutBusy = true;
   bool _captureOpen = false;
+  bool _backupOpen = false;
   String? _shortcutIssue;
+
+  bool get _canBackup =>
+      widget.recoveryDirectory != null &&
+      _loaded &&
+      !_busy &&
+      !_backupOpen &&
+      !_captureOpen &&
+      _draft == null &&
+      (widget.capture == null || !_shortcutBusy);
+
+  Future<void> _openBackup() async {
+    if (!_canBackup || !mounted || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    setState(() {
+      _backupOpen = true;
+      _captureOpen = true;
+    });
+    try {
+      final scaffold = _scaffold.currentState;
+      if (scaffold != null && scaffold.isDrawerOpen) scaffold.closeDrawer();
+      if (scaffold != null && scaffold.isEndDrawerOpen) {
+        scaffold.closeEndDrawer();
+      }
+      final restored = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => BackupDialog(
+          store: widget.store,
+          recoveryDirectory: widget.recoveryDirectory!,
+        ),
+      );
+      if (!mounted || restored != true) return;
+      ScaffoldMessenger.of(context).clearSnackBars();
+      setState(() {
+        _listId = null;
+        _section = _Section.today;
+        _plannerDate = null;
+        _busy = true;
+        _error = null;
+      });
+      try {
+        final tasks = await widget.store.tasks();
+        final lists = await widget.store.lists();
+        if (!mounted) return;
+        setState(() {
+          _tasks = tasks;
+          _lists = lists;
+          _loaded = true;
+        });
+        _notice('Данные восстановлены.');
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            _tasks = <TaskEntry>[];
+            _lists = <TaskListEntry>[];
+            _loaded = false;
+            _error =
+                'Данные восстановлены, но не удалось обновить список задач.';
+          });
+        }
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _backupOpen = false;
+          _captureOpen = false;
+        });
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -306,7 +387,7 @@ class _HomeState extends State<_Home> {
     String? message,
     VoidCallback? undo,
   }) async {
-    if (_busy || !mounted) return;
+    if (_busy || _backupOpen || !mounted) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -931,6 +1012,14 @@ class _HomeState extends State<_Home> {
               title: const Text('Быстрое добавление'),
               subtitle: Text(widget.capture!.active.label),
               onTap: _shortcutBusy ? null : _shortcutSettings,
+            ),
+          if (widget.recoveryDirectory != null)
+            ListTile(
+              key: const ValueKey('backup-settings'),
+              leading: const Icon(Icons.backup_outlined),
+              title: const Text('Резервная копия'),
+              enabled: _canBackup,
+              onTap: _canBackup ? _openBackup : null,
             ),
           ListTile(
             key: const ValueKey('theme-toggle'),
