@@ -5,6 +5,13 @@ import 'package:sqflite_common/sqlite_api.dart';
 
 import '../domain/tasks.dart';
 
+class BackupSummary {
+  final int tasks;
+  final int lists;
+
+  const BackupSummary({required this.tasks, required this.lists});
+}
+
 class TaskStore {
   static const int _schemaVersion = 1;
   static final Random _random = Random.secure();
@@ -66,6 +73,120 @@ class TaskStore {
   }
 
   Future<void> close() => _db.close();
+
+  /// Reads both tables from one SQLite snapshot, including trash and history.
+  /// Version 1 uses the database column names and a JSON array for tags.
+  Future<String> exportBackup() async {
+    final snapshot = await _db.transaction<Map<String, Object?>>((txn) async {
+      final lists = await txn.query(
+        'task_lists',
+        orderBy: 'rowid',
+        limit: _Backup.maxLists + 1,
+      );
+      final tasks = await txn.query(
+        'tasks',
+        orderBy: 'rowid',
+        limit: _Backup.maxTasks + 1,
+      );
+      if (lists.length > _Backup.maxLists || tasks.length > _Backup.maxTasks) {
+        throw const FormatException('Too many records for a backup');
+      }
+      return <String, Object?>{
+        'magic': _Backup.magic,
+        'version': _Backup.version,
+        'lists': lists,
+        'tasks': <Map<String, Object?>>[
+          for (final row in tasks)
+            <String, Object?>{
+              ...row,
+              'tags': jsonDecode(row['tags'] as String),
+            },
+        ],
+      };
+    });
+    final output = jsonEncode(snapshot);
+    // Never return a snapshot that this version cannot restore.
+    _Backup.decode(output);
+    return output;
+  }
+
+  /// Validates the entire snapshot on every call. Preview never writes.
+  /// Applying replaces all lists and tasks in a single transaction.
+  Future<BackupSummary> restoreBackup(
+    String input, {
+    required bool apply,
+  }) async {
+    final backup = _Backup.decode(input);
+    final summary = BackupSummary(
+      tasks: backup.tasks.length,
+      lists: backup.lists.length,
+    );
+    if (!apply) return summary;
+
+    await _db.transaction<void>((txn) async {
+      // Delete all self-referencing rows in one statement. Foreign keys stay on.
+      await txn.delete('tasks');
+      await txn.delete('task_lists');
+
+      final inserts = txn.batch();
+      for (final row in backup.lists) {
+        inserts.insert('task_lists', row);
+      }
+      // Preserve row ordering even when a successor precedes its parent in JSON.
+      for (final row in backup.tasks) {
+        inserts.insert('tasks', <String, Object?>{
+          ...row,
+          'occurrence_root': null,
+          'predecessor_id': null,
+        });
+      }
+      await inserts.commit(noResult: true);
+
+      final links = txn.batch();
+      for (final row in backup.tasks) {
+        if (row['predecessor_id'] == null) continue;
+        links.update(
+          'tasks',
+          <String, Object?>{
+            'occurrence_root': row['occurrence_root'],
+            'predecessor_id': row['predecessor_id'],
+          },
+          where: 'id = ?',
+          whereArgs: <Object?>[row['id']],
+        );
+      }
+      await links.commit(noResult: true);
+
+      if ((await txn.rawQuery('PRAGMA foreign_key_check')).isNotEmpty) {
+        throw StateError('Restored foreign keys are inconsistent');
+      }
+      await _verifyRows(txn, 'task_lists', backup.lists);
+      await _verifyRows(txn, 'tasks', backup.tasks);
+    });
+    return summary;
+  }
+
+  static Future<void> _verifyRows(
+    Transaction txn,
+    String table,
+    List<Map<String, Object?>> expected,
+  ) async {
+    final actual = await txn.query(table, orderBy: 'rowid');
+    if (actual.length != expected.length) {
+      throw StateError('Restored record count differs in $table');
+    }
+    for (var i = 0; i < expected.length; i++) {
+      final row = actual[i];
+      final original = expected[i];
+      if (row.length != original.length ||
+          original.entries.any(
+            (entry) =>
+                !row.containsKey(entry.key) || row[entry.key] != entry.value,
+          )) {
+        throw StateError('Restored record differs in $table');
+      }
+    }
+  }
 
   /// Includes completed and soft-deleted tasks so callers can restore them.
   Future<List<TaskEntry>> tasks() async {
@@ -343,5 +464,279 @@ class TaskStore {
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
         '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
         '${hex.substring(20)}';
+  }
+}
+
+/// Validated version 1 records, ready for SQLite without coercion.
+class _Backup {
+  static const String magic = 'doto-backup';
+  static const int version = 1;
+  static const int maxTasks = 10000;
+  static const int maxLists = 1000;
+  static const int _maxBytes = 8 * 1024 * 1024;
+  static const int _maxStringLength = 65536;
+  static const int _maxIdLength = 128;
+  static const int _maxTags = 256;
+
+  static const Set<String> _headerKeys = <String>{
+    'magic',
+    'version',
+    'lists',
+    'tasks',
+  };
+  static const Set<String> _listKeys = <String>{'id', 'name'};
+  static const Set<String> _taskKeys = <String>{
+    'id',
+    'title',
+    'notes',
+    'due_date',
+    'due_minutes',
+    'priority',
+    'tags',
+    'list_id',
+    'recurrence',
+    'completed',
+    'deleted',
+    'occurrence_root',
+    'predecessor_id',
+    'monthly_day',
+    'created_at',
+  };
+
+  final List<Map<String, Object?>> lists;
+  final List<Map<String, Object?>> tasks;
+
+  const _Backup(this.lists, this.tasks);
+
+  static _Backup decode(String input) {
+    if (input.length > _maxBytes || utf8.encode(input).length > _maxBytes) {
+      throw const FormatException('Backup exceeds 8 MiB');
+    }
+    final memberCount = _inspectStructure(input);
+    final header = _record(jsonDecode(input), _headerKeys);
+    if (header['magic'] != magic ||
+        header['version'] is! int ||
+        header['version'] != version) {
+      throw const FormatException('Unrecognized backup format or version');
+    }
+    final rawLists = _array(header['lists'], maxLists, 'lists');
+    final rawTasks = _array(header['tasks'], maxTasks, 'tasks');
+    // jsonDecode keeps only the last value of a repeated object key.
+    // Count the original members as well as checking each decoded key set.
+    if (memberCount !=
+        _headerKeys.length +
+            rawLists.length * _listKeys.length +
+            rawTasks.length * _taskKeys.length) {
+      throw const FormatException('Unexpected or duplicate backup fields');
+    }
+
+    final lists = <Map<String, Object?>>[];
+    final listIds = <String>{};
+    for (final value in rawLists) {
+      final row = _record(value, _listKeys);
+      final id = _id(row['id']);
+      if (!listIds.add(id)) {
+        throw const FormatException('Duplicate list ID');
+      }
+      if (_text(row['name'], 'name').trim().isEmpty) {
+        throw const FormatException('List name must not be blank');
+      }
+      lists.add(row);
+    }
+
+    final tasks = <Map<String, Object?>>[];
+    final byId = <String, Map<String, Object?>>{};
+    final successors = <String, String>{};
+    for (final value in rawTasks) {
+      final row = _record(value, _taskKeys);
+      final id = _id(row['id']);
+      if (byId.containsKey(id) || listIds.contains(id)) {
+        throw const FormatException('Duplicate task ID');
+      }
+      _text(row['title'], 'title');
+      _text(row['notes'], 'notes');
+      _text(row['recurrence'], 'recurrence');
+      if (row['due_date'] != null) _text(row['due_date'], 'due_date');
+      _optionalInteger(row['due_minutes'], 0, 1439, 'due_minutes');
+      _optionalInteger(row['priority'], 1, 3, 'priority');
+      _integer(row['completed'], 0, 1, 'completed');
+      _integer(row['deleted'], 0, 1, 'deleted');
+      _integer(row['created_at'], 0, 8640000000000000, 'created_at');
+      final anchor = _optionalInteger(row['monthly_day'], 1, 31, 'monthly_day');
+      final tags = _array(row['tags'], _maxTags, 'tags');
+      for (final tag in tags) {
+        _text(tag, 'tag');
+      }
+      final listId = _optionalId(row['list_id']);
+      if (listId != null && !listIds.contains(listId)) {
+        throw const FormatException('Unknown task list');
+      }
+      final root = _optionalId(row['occurrence_root']);
+      final predecessor = _optionalId(row['predecessor_id']);
+      if ((root == null) != (predecessor == null) ||
+          root == id ||
+          predecessor == id) {
+        throw const FormatException('Invalid occurrence references');
+      }
+      if (predecessor != null) {
+        if (successors.containsKey(predecessor)) {
+          throw const FormatException('Duplicate predecessor');
+        }
+        successors[predecessor] = id;
+      }
+
+      final stored = <String, Object?>{...row, 'tags': jsonEncode(tags)};
+      try {
+        TaskStore._validate(TaskStore._fromRow(stored));
+      } on ArgumentError {
+        throw const FormatException('Invalid task fields or calendar date');
+      }
+      if (anchor != null) {
+        if (row['recurrence'] != 'monthly' ||
+            predecessor == null ||
+            row['due_date'] == null) {
+          throw const FormatException('Unexpected monthly anchor');
+        }
+        final date = TaskStore._parseDate(row['due_date'] as String);
+        final lastDay = DateTime.utc(date.year, date.month + 1, 0).day;
+        if (date.day != min(anchor, lastDay)) {
+          throw const FormatException('Monthly anchor does not match due date');
+        }
+      }
+      byId[id] = stored;
+      tasks.add(stored);
+    }
+
+    _validateLineage(byId, successors);
+    return _Backup(lists, tasks);
+  }
+
+  static void _validateLineage(
+    Map<String, Map<String, Object?>> byId,
+    Map<String, String> successors,
+  ) {
+    for (final row in byId.values) {
+      final predecessor = row['predecessor_id'] as String?;
+      final root = row['occurrence_root'] as String?;
+      if (predecessor != null &&
+          (!byId.containsKey(predecessor) || !byId.containsKey(root))) {
+        throw const FormatException('Missing occurrence dependency');
+      }
+    }
+
+    // Each task has at most one predecessor and one successor. Walk from
+    // every root without recursion so long chains cannot exhaust the stack.
+    final visited = <String>{};
+    for (final entry in byId.entries) {
+      if (entry.value['predecessor_id'] != null) continue;
+      final root = entry.key;
+      String? current = root;
+      while (current != null) {
+        if (!visited.add(current)) {
+          throw const FormatException('Cyclic occurrence chain');
+        }
+        if (current != root && byId[current]!['occurrence_root'] != root) {
+          throw const FormatException('Inconsistent occurrence root');
+        }
+        current = successors[current];
+      }
+    }
+    if (visited.length != byId.length) {
+      throw const FormatException('Cyclic occurrence chain');
+    }
+  }
+
+  static Map<String, Object?> _record(Object? value, Set<String> keys) {
+    if (value is! Map<String, Object?> ||
+        value.length != keys.length ||
+        !keys.every(value.containsKey)) {
+      throw const FormatException('Invalid backup record fields');
+    }
+    return value;
+  }
+
+  static List<Object?> _array(Object? value, int limit, String field) {
+    if (value is! List<Object?> || value.length > limit) {
+      throw FormatException('Invalid or oversized $field array');
+    }
+    return value;
+  }
+
+  static String _text(Object? value, String field) {
+    if (value is! String ||
+        value.length > _maxStringLength ||
+        value.contains('\u0000') ||
+        value.runes.any((rune) => rune >= 0xd800 && rune <= 0xdfff)) {
+      throw FormatException('Invalid or oversized $field string');
+    }
+    return value;
+  }
+
+  static String _id(Object? value) {
+    final id = _text(value, 'id');
+    if (id.isEmpty || id.length > _maxIdLength || id.trim() != id) {
+      throw const FormatException('Invalid ID');
+    }
+    return id;
+  }
+
+  static String? _optionalId(Object? value) =>
+      value == null ? null : _id(value);
+
+  static int _integer(Object? value, int low, int high, String field) {
+    if (value is! int || value < low || value > high) {
+      throw FormatException('Invalid $field integer');
+    }
+    return value;
+  }
+
+  static int? _optionalInteger(
+    Object? value,
+    int low,
+    int high,
+    String field,
+  ) => value == null ? null : _integer(value, low, high, field);
+
+  /// Bound nesting and collection sizes before allocating decoded objects.
+  /// JSON syntax and escape validity are checked by jsonDecode afterwards.
+  static int _inspectStructure(String input) {
+    final separators = List<int>.filled(5, 0);
+    const limits = <int>[0, 4, maxTasks, 15, _maxTags];
+    var depth = 0;
+    var members = 0;
+    var quoted = false;
+    for (var i = 0; i < input.length; i++) {
+      final code = input.codeUnitAt(i);
+      if (quoted) {
+        if (code == 0x5c) {
+          i++;
+        } else if (code == 0x22) {
+          quoted = false;
+        }
+        continue;
+      }
+      if (code == 0x22) {
+        quoted = true;
+      } else if (code == 0x7b || code == 0x5b) {
+        depth++;
+        if (depth > 4) {
+          throw const FormatException('Backup is nested too deeply');
+        }
+        separators[depth] = 0;
+      } else if (code == 0x7d || code == 0x5d) {
+        depth--;
+        if (depth < 0) throw const FormatException('Invalid JSON structure');
+      } else if (code == 0x3a) {
+        members++;
+      } else if (code == 0x2c) {
+        if (depth == 0 || ++separators[depth] >= limits[depth]) {
+          throw const FormatException('Oversized or invalid JSON collection');
+        }
+      }
+    }
+    if (quoted || depth != 0) {
+      throw const FormatException('Incomplete JSON structure');
+    }
+    return members;
   }
 }
