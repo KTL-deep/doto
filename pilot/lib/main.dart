@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' as sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
@@ -9,6 +11,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
 import 'data/task_store.dart';
 import 'domain/quick_add.dart';
 import 'domain/tasks.dart';
+import 'platform/global_capture.dart';
 import 'ui/day_planner.dart';
 
 Future<void> main() async {
@@ -36,7 +39,17 @@ Future<void> main() async {
       factory,
       p.join(directory.path, 'doto.sqlite'),
     );
-    runApp(DoToApp(store: store, closeOnDispose: true));
+    runApp(
+      DoToApp(
+        store: store,
+        closeOnDispose: true,
+        capture: Platform.isWindows
+            ? GlobalCapture(
+                preferences: File(p.join(directory.path, 'shortcut.txt')),
+              )
+            : null,
+      ),
+    );
   } catch (error) {
     runApp(
       MaterialApp(
@@ -98,10 +111,16 @@ ThemeData _theme(bool paper) {
 }
 
 class DoToApp extends StatefulWidget {
-  const DoToApp({super.key, required this.store, this.closeOnDispose = false});
+  const DoToApp({
+    super.key,
+    required this.store,
+    this.closeOnDispose = false,
+    this.capture,
+  });
 
   final TaskStore store;
   final bool closeOnDispose;
+  final GlobalCapture? capture;
 
   @override
   State<DoToApp> createState() => _DoToAppState();
@@ -127,6 +146,7 @@ class _DoToAppState extends State<DoToApp> {
       themeAnimationDuration: Duration.zero,
       home: _Home(
         store: widget.store,
+        capture: widget.capture,
         paper: _paper,
         toggleTheme: () => setState(() => _paper = !_paper),
       ),
@@ -228,11 +248,13 @@ class _Draft {
 class _Home extends StatefulWidget {
   const _Home({
     required this.store,
+    required this.capture,
     required this.paper,
     required this.toggleTheme,
   });
 
   final TaskStore store;
+  final GlobalCapture? capture;
   final bool paper;
   final VoidCallback toggleTheme;
 
@@ -255,14 +277,24 @@ class _HomeState extends State<_Home> {
   bool _loaded = false;
   String? _error;
 
+  bool _shortcutBusy = true;
+  bool _captureOpen = false;
+  String? _shortcutIssue;
+
   @override
   void initState() {
     super.initState();
     _run();
+    if (widget.capture != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_configureShortcut());
+      });
+    }
   }
 
   @override
   void dispose() {
+    unawaited(widget.capture?.dispose());
     _quick.dispose();
     _search.dispose();
     super.dispose();
@@ -345,22 +377,213 @@ class _HomeState extends State<_Home> {
     });
   }
 
-  _Draft _parse(String input) {
+  _Draft _parse(String input, {bool inbox = false}) {
     final now = DateTime.now();
     final parsed = parseQuickAdd(input, now: now);
-    final hour = parsed.hour;
-    final date = parsed.date;
+    final schedule = quickAddSchedule(
+      now: now,
+      date: parsed.date,
+      hour: parsed.hour,
+      minute: parsed.minute,
+      defaultToday: !inbox && _section == _Section.today,
+    );
     return _Draft(
       quickInput: input,
       title: parsed.title,
-      date: date != null
-          ? _day(date)
-          : (_section == _Section.today || hour != null ? _day(now) : null),
-      minutes: hour == null ? null : hour * 60 + (parsed.minute ?? 0),
+      date: schedule.date,
+      minutes: schedule.minutes,
       priority: parsed.priority,
       tags: List<String>.of(parsed.tags),
-      listId: _section == _Section.custom ? _listId : null,
+      listId: !inbox && _section == _Section.custom ? _listId : null,
     );
+  }
+
+  Future<void> _configureShortcut([CaptureShortcut? choice]) async {
+    final capture = widget.capture;
+    if (capture == null || !mounted) return;
+    setState(() => _shortcutBusy = true);
+    final issue = choice == null
+        ? await capture.start(_showCapture)
+        : await capture.setShortcut(choice);
+    if (!mounted) return;
+    setState(() {
+      _shortcutBusy = false;
+      _shortcutIssue = issue;
+    });
+    if (issue != null) {
+      ScaffoldMessenger.of(context)
+        ..removeCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(issue),
+            duration: const Duration(seconds: 10),
+            action: SnackBarAction(
+              label: 'Изменить',
+              onPressed: _shortcutSettings,
+            ),
+          ),
+        );
+    }
+  }
+
+  Future<void> _shortcutSettings() async {
+    final capture = widget.capture;
+    if (capture == null ||
+        _shortcutBusy ||
+        !mounted ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final choice = await showDialog<CaptureShortcut>(
+      context: context,
+      builder: (dialog) => SimpleDialog(
+        title: const Text('Быстрое добавление'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: Text('Работает, пока DoTo запущено, даже в свёрнутом окне.'),
+          ),
+          if (_shortcutIssue != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+              child: Text(
+                _shortcutIssue!,
+                style: TextStyle(color: Theme.of(dialog).colorScheme.error),
+              ),
+            ),
+          for (final option in CaptureShortcut.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialog, option),
+              child: Row(
+                children: [
+                  Icon(
+                    option == capture.active
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                  ),
+                  const SizedBox(width: 12),
+                  Text(option.label),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (mounted && choice != null) await _configureShortcut(choice);
+  }
+
+  Future<void> _showCapture() async {
+    if (!mounted || _captureOpen || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _captureOpen = true;
+    var input = '';
+    var saving = false;
+    String? error;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => StatefulBuilder(
+          builder: (dialog, update) {
+            Future<void> submit() async {
+              if (saving || !mounted) return;
+              if (_busy) {
+                update(() => error = 'Дождитесь завершения операции');
+                return;
+              }
+              final draft = _parse(input, inbox: true);
+              final title = draft.title.trim();
+              if (input.trim().isEmpty || title.isEmpty) {
+                update(() => error = 'Введите название задачи');
+                return;
+              }
+              update(() {
+                saving = true;
+                error = null;
+              });
+              var written = false;
+              await _run(
+                write: () async {
+                  await widget.store.createTask(
+                    title: title,
+                    notes: draft.notes,
+                    dueDate: draft.date,
+                    dueMinutes: draft.minutes,
+                    priority: draft.priority,
+                    tags: draft.tags,
+                    listId: null,
+                    recurrence: draft.recurrence,
+                  );
+                },
+                onWritten: () => written = true,
+              );
+              if (!mounted || !dialog.mounted) return;
+              if (written) {
+                Navigator.pop(dialog);
+                _notice('Задача добавлена во «Входящие»');
+              } else {
+                update(() {
+                  saving = false;
+                  error = _error ?? 'Не удалось добавить задачу';
+                });
+              }
+            }
+
+            void cancel() {
+              if (!saving) Navigator.pop(dialog);
+            }
+
+            return PopScope(
+              canPop: !saving,
+              child: CallbackShortcuts(
+                bindings: {
+                  const SingleActivator(LogicalKeyboardKey.escape): cancel,
+                },
+                child: AlertDialog(
+                  title: const Text('Новая задача · Входящие'),
+                  content: SizedBox(
+                    width: 420,
+                    child: TextField(
+                      key: const ValueKey('global-capture-input'),
+                      autofocus: true,
+                      readOnly: saving,
+                      textInputAction: TextInputAction.done,
+                      decoration: InputDecoration(
+                        hintText: 'Название задачи',
+                        errorText: error,
+                        errorMaxLines: 3,
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(
+                            color: Theme.of(dialog).colorScheme.primary,
+                            width: 2,
+                          ),
+                        ),
+                      ),
+                      onChanged: (value) => input = value,
+                      onEditingComplete: () {},
+                      onSubmitted: (_) => submit(),
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: saving ? null : cancel,
+                      child: const Text('Отмена'),
+                    ),
+                    FilledButton(
+                      onPressed: saving ? null : submit,
+                      child: const Text('Добавить'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    } finally {
+      _captureOpen = false;
+    }
   }
 
   void _open(_Draft draft) {
@@ -697,6 +920,18 @@ class _HomeState extends State<_Home> {
             ),
           ),
           const Divider(height: 1),
+          if (widget.capture != null)
+            ListTile(
+              key: const ValueKey('capture-settings'),
+              leading: Icon(
+                _shortcutIssue == null
+                    ? Icons.keyboard_outlined
+                    : Icons.warning_amber_rounded,
+              ),
+              title: const Text('Быстрое добавление'),
+              subtitle: Text(widget.capture!.active.label),
+              onTap: _shortcutBusy ? null : _shortcutSettings,
+            ),
           ListTile(
             key: const ValueKey('theme-toggle'),
             leading: Icon(
