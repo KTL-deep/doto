@@ -1,0 +1,1447 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart' as sqflite;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+    show DatabaseFactory, databaseFactoryFfi, sqfliteFfiInit;
+
+import 'data/task_store.dart';
+import 'domain/quick_add.dart';
+import 'domain/tasks.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final DatabaseFactory factory;
+    if (Platform.isWindows) {
+      sqfliteFfiInit();
+      factory = databaseFactoryFfi;
+    } else {
+      factory = sqflite.databaseFactory;
+    }
+    final Directory directory;
+    if (Platform.isWindows) {
+      final appData = Platform.environment['LOCALAPPDATA'];
+      if (appData == null || appData.isEmpty) {
+        throw StateError('Local application data directory is unavailable.');
+      }
+      directory = Directory(p.join(appData, 'DoTo'));
+    } else {
+      directory = Directory(await sqflite.getDatabasesPath());
+    }
+    await directory.create(recursive: true);
+    final store = await TaskStore.open(
+      factory,
+      p.join(directory.path, 'doto.sqlite'),
+    );
+    runApp(DoToApp(store: store, closeOnDispose: true));
+  } catch (error) {
+    runApp(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: _theme(false),
+        home: Scaffold(
+          body: SafeArea(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: SelectableText('Не удалось открыть базу задач.\n$error'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+ThemeData _theme(bool paper) {
+  final scheme =
+      ColorScheme.fromSeed(
+        seedColor: const Color(0xFFF3BD55),
+        brightness: paper ? Brightness.light : Brightness.dark,
+      ).copyWith(
+        primary: paper ? const Color(0xFF815300) : const Color(0xFFF3BD55),
+        onPrimary: paper ? Colors.white : const Color(0xFF251B09),
+        surface: paper ? const Color(0xFFFAF9F6) : const Color(0xFF17191D),
+        surfaceContainerLow: paper
+            ? const Color(0xFFF1F0EC)
+            : const Color(0xFF121418),
+        surfaceContainer: paper
+            ? const Color(0xFFF4F3EF)
+            : const Color(0xFF1E2126),
+        surfaceContainerHighest: paper
+            ? const Color(0xFFE9E7E1)
+            : const Color(0xFF292D34),
+        outlineVariant: paper
+            ? const Color(0xFFDDDAD2)
+            : const Color(0xFF30343B),
+      );
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: scheme.surface,
+    dividerColor: scheme.outlineVariant,
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: scheme.surfaceContainerHighest,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide.none,
+      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+    ),
+    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+  );
+}
+
+class DoToApp extends StatefulWidget {
+  const DoToApp({super.key, required this.store, this.closeOnDispose = false});
+
+  final TaskStore store;
+  final bool closeOnDispose;
+
+  @override
+  State<DoToApp> createState() => _DoToAppState();
+}
+
+class _DoToAppState extends State<DoToApp> {
+  bool _paper = false;
+
+  @override
+  void dispose() {
+    if (widget.closeOnDispose) {
+      widget.store.close();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'DoTo',
+      debugShowCheckedModeBanner: false,
+      theme: _theme(_paper),
+      themeAnimationDuration: Duration.zero,
+      home: _Home(
+        store: widget.store,
+        paper: _paper,
+        toggleTheme: () => setState(() => _paper = !_paper),
+      ),
+    );
+  }
+}
+
+enum _Section {
+  today('Сегодня', Icons.wb_sunny_outlined),
+  inbox('Входящие', Icons.inbox_outlined),
+  upcoming('Предстоящие', Icons.date_range_outlined),
+  all('Все задачи', Icons.checklist_rounded),
+  completed('Завершённые', Icons.task_alt_rounded),
+  trash('Корзина', Icons.delete_outline_rounded),
+  custom('Список', Icons.list_rounded);
+
+  const _Section(this.label, this.icon);
+  final String label;
+  final IconData icon;
+}
+
+String _day(DateTime date) => date.toIso8601String().split('T').first;
+
+String _two(int value) => value.toString().padLeft(2, '0');
+
+String _clock(int minutes) => '${_two(minutes ~/ 60)}:${_two(minutes % 60)}';
+
+String _dateLabel(String value) {
+  final date = DateTime.tryParse(value);
+  if (date == null) return value;
+  final now = DateTime.now();
+  if (value == _day(now)) return 'Сегодня';
+  if (value == _day(DateTime(now.year, now.month, now.day + 1))) {
+    return 'Завтра';
+  }
+  const months = <String>[
+    'января',
+    'февраля',
+    'марта',
+    'апреля',
+    'мая',
+    'июня',
+    'июля',
+    'августа',
+    'сентября',
+    'октября',
+    'ноября',
+    'декабря',
+  ];
+  final year = date.year == now.year ? '' : ' ${date.year}';
+  return '${date.day} ${months[date.month - 1]}$year';
+}
+
+const _recurrences = <String, String>{
+  'none': 'Без повтора',
+  'daily': 'Каждый день',
+  'weekly': 'Каждую неделю',
+  'monthly': 'Каждый месяц',
+  'yearly': 'Каждый год',
+};
+
+class _Draft {
+  _Draft({
+    this.original,
+    this.quickInput,
+    required this.title,
+    this.notes = '',
+    this.date,
+    this.minutes,
+    this.priority,
+    this.tags = const <String>[],
+    this.listId,
+    this.recurrence = 'none',
+  });
+
+  factory _Draft.edit(TaskEntry task) => _Draft(
+    original: task,
+    title: task.title,
+    notes: task.notes,
+    date: task.dueDate,
+    minutes: task.dueMinutes,
+    priority: task.priority,
+    tags: List<String>.of(task.tags),
+    listId: task.listId,
+    recurrence: task.recurrence,
+  );
+
+  final TaskEntry? original;
+  final String? quickInput;
+  String title;
+  String notes;
+  String? date;
+  int? minutes;
+  int? priority;
+  List<String> tags;
+  String? listId;
+  String recurrence;
+}
+
+class _Home extends StatefulWidget {
+  const _Home({
+    required this.store,
+    required this.paper,
+    required this.toggleTheme,
+  });
+
+  final TaskStore store;
+  final bool paper;
+  final VoidCallback toggleTheme;
+
+  @override
+  State<_Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<_Home> {
+  final _quick = TextEditingController();
+  final _search = TextEditingController();
+  final _scaffold = GlobalKey<ScaffoldState>();
+  List<TaskEntry> _tasks = <TaskEntry>[];
+  List<TaskListEntry> _lists = <TaskListEntry>[];
+  _Section _section = _Section.today;
+  String? _listId;
+  _Draft? _draft;
+  bool _searching = false;
+  bool _busy = false;
+  bool _loaded = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  @override
+  void dispose() {
+    _quick.dispose();
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run({
+    Future<void> Function()? write,
+    VoidCallback? onWritten,
+    String? message,
+    VoidCallback? undo,
+  }) async {
+    if (_busy || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (write != null) {
+        await write();
+        if (!mounted) return;
+        onWritten?.call();
+      }
+      final tasks = await widget.store.tasks();
+      final lists = await widget.store.lists();
+      if (!mounted) return;
+      setState(() {
+        _tasks = tasks;
+        _lists = lists;
+        _loaded = true;
+      });
+      if (message != null) _notice(message, undo: undo);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = 'Не удалось выполнить операцию. $error');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _notice(String text, {VoidCallback? undo}) {
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          duration: Duration(seconds: undo == null ? 3 : 6),
+          action: undo == null
+              ? null
+              : SnackBarAction(label: 'Отменить', onPressed: undo),
+        ),
+      );
+  }
+
+  String? _listName(String? id) {
+    if (id == null) return null;
+    for (final list in _lists) {
+      if (list.id == id) return list.name;
+    }
+    return null;
+  }
+
+  String get _heading => _section == _Section.custom
+      ? _listName(_listId) ?? 'Список'
+      : _section.label;
+
+  void _select(_Section section, [String? id]) {
+    if (_busy) return;
+    _scaffold.currentState?.closeDrawer();
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _section = section;
+      _listId = id;
+      _draft = null;
+      _searching = false;
+      _search.clear();
+    });
+  }
+
+  _Draft _parse(String input) {
+    final now = DateTime.now();
+    final parsed = parseQuickAdd(input, now: now);
+    final hour = parsed.hour;
+    final date = parsed.date;
+    return _Draft(
+      quickInput: input,
+      title: parsed.title,
+      date: date != null
+          ? _day(date)
+          : (_section == _Section.today || hour != null ? _day(now) : null),
+      minutes: hour == null ? null : hour * 60 + (parsed.minute ?? 0),
+      priority: parsed.priority,
+      tags: List<String>.of(parsed.tags),
+      listId: _section == _Section.custom ? _listId : null,
+    );
+  }
+
+  void _open(_Draft draft) {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() => _draft = draft);
+  }
+
+  void _closeEditor() {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() => _draft = null);
+  }
+
+  Future<void> _save(_Draft draft) async {
+    if (_busy) return;
+    final title = draft.title.trim();
+    if (title.isEmpty) {
+      _notice('Введите название задачи');
+      return;
+    }
+    final original = draft.original;
+    final date =
+        draft.date ??
+        (draft.minutes != null ||
+                (original == null && _section == _Section.today)
+            ? _day(DateTime.now())
+            : null);
+    final outsideToday =
+        _section == _Section.today && date != _day(DateTime.now());
+    final outsideUpcoming =
+        _section == _Section.upcoming &&
+        (date == null || date.compareTo(_day(DateTime.now())) <= 0);
+    final outsideList =
+        (_section == _Section.inbox && draft.listId != null) ||
+        (_section == _Section.custom && draft.listId != _listId);
+    await _run(
+      write: () async {
+        if (original == null) {
+          await widget.store.createTask(
+            title: title,
+            notes: draft.notes,
+            dueDate: date,
+            dueMinutes: draft.minutes,
+            priority: draft.priority,
+            tags: draft.tags,
+            listId: draft.listId,
+            recurrence: draft.recurrence,
+          );
+        } else {
+          await widget.store.saveTask(
+            original.copyWith(
+              title: title,
+              notes: draft.notes,
+              dueDate: date,
+              dueMinutes: draft.minutes,
+              priority: draft.priority,
+              tags: draft.tags,
+              listId: draft.listId,
+              recurrence: draft.recurrence,
+            ),
+          );
+        }
+      },
+      onWritten: () {
+        if (identical(_draft, draft)) _draft = null;
+        if (draft.quickInput != null && draft.quickInput == _quick.text) {
+          _quick.clear();
+        }
+        if (original == null) {
+          _search.clear();
+          _searching = false;
+        }
+      },
+      message: outsideToday || outsideUpcoming || outsideList
+          ? 'Задача сохранена в другом разделе'
+          : null,
+    );
+  }
+
+  Future<void> _complete(TaskEntry task, bool value, {bool offerUndo = true}) {
+    return _run(
+      write: () async {
+        await widget.store.setCompleted(task.id, value);
+      },
+      onWritten: () {
+        if (_draft?.original?.id == task.id) _draft = null;
+      },
+      message: offerUndo
+          ? (value ? 'Задача завершена' : 'Задача снова активна')
+          : null,
+      undo: offerUndo ? () => _complete(task, !value, offerUndo: false) : null,
+    );
+  }
+
+  Future<void> _delete(TaskEntry task, bool value, {bool offerUndo = true}) {
+    return _run(
+      write: () async {
+        await widget.store.setDeleted(task.id, value);
+      },
+      onWritten: () {
+        if (_draft?.original?.id == task.id) _draft = null;
+      },
+      message: offerUndo
+          ? (value ? 'Задача в корзине' : 'Задача восстановлена')
+          : null,
+      undo: offerUndo ? () => _delete(task, !value, offerUndo: false) : null,
+    );
+  }
+
+  Future<void> _addList() async {
+    if (_busy) return;
+    _scaffold.currentState?.closeDrawer();
+    String name = '';
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Новый список'),
+        content: TextFormField(
+          key: const ValueKey('list-name'),
+          autofocus: true,
+          maxLength: 80,
+          decoration: const InputDecoration(hintText: 'Название списка'),
+          onChanged: (value) => name = value,
+          onFieldSubmitted: (value) => Navigator.pop(dialogContext, value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, name),
+            child: const Text('Создать'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || result == null) return;
+    final trimmed = result.trim();
+    if (trimmed.isEmpty) {
+      _notice('Введите название списка');
+      return;
+    }
+    if (_lists.any(
+      (item) => item.name.toLowerCase() == trimmed.toLowerCase(),
+    )) {
+      _notice('Такой список уже есть');
+      return;
+    }
+    await _run(
+      write: () async {
+        await widget.store.addList(trimmed);
+      },
+    );
+  }
+
+  Future<void> _removeList(TaskListEntry list) async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Удалить список?'),
+        content: Text(
+          'Все задачи из списка «${list.name}» перейдут во «Входящие». Задачи сохранятся.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Удалить список'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    _scaffold.currentState?.closeDrawer();
+    await _run(
+      write: () async {
+        await widget.store.removeList(list.id);
+      },
+      onWritten: () {
+        if (_listId == list.id) {
+          _section = _Section.inbox;
+          _listId = null;
+        }
+        if (_draft?.listId == list.id || _draft?.original?.listId == list.id) {
+          _draft = null;
+        }
+      },
+      message: 'Список удалён. Задачи сохранены',
+    );
+  }
+
+  bool _matches(TaskEntry task, _Section section, String today, [String? id]) {
+    if (section == _Section.trash) return task.deleted;
+    if (task.deleted) return false;
+    if (section == _Section.completed) return task.completed;
+    if (task.completed) return false;
+    return switch (section) {
+      _Section.today => task.dueDate == today,
+      _Section.inbox => task.listId == null,
+      _Section.upcoming => (task.dueDate ?? '').compareTo(today) > 0,
+      _Section.all => true,
+      _Section.custom => task.listId == id,
+      _Section.completed || _Section.trash => false,
+    };
+  }
+
+  List<TaskEntry> _visible(String today) {
+    final query = _search.text.trim().toLowerCase();
+    final result = _tasks.where((task) {
+      if (!_matches(task, _section, today, _listId)) return false;
+      if (query.isEmpty) return true;
+      return <String>[
+        task.title,
+        task.notes,
+        ...task.tags,
+      ].join(' ').toLowerCase().contains(query);
+    }).toList();
+    result.sort((a, b) {
+      final date = (a.dueDate ?? '9999-12-31').compareTo(
+        b.dueDate ?? '9999-12-31',
+      );
+      if (date != 0) return date;
+      final time = (a.dueMinutes ?? 1440).compareTo(b.dueMinutes ?? 1440);
+      if (time != 0) return time;
+      final title = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+      return title == 0 ? a.id.compareTo(b.id) : title;
+    });
+    return result;
+  }
+
+  Widget _navigation(String today) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    Widget item(_Section section, {TaskListEntry? list}) {
+      final selected = _section == section && _listId == list?.id;
+      final count = _tasks
+          .where((task) => _matches(task, section, today, list?.id))
+          .length;
+      return ListTile(
+        key: ValueKey('nav-${list?.id ?? section.name}'),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        selected: selected,
+        selectedColor: colors.primary,
+        selectedTileColor: colors.primary.withValues(alpha: 0.12),
+        contentPadding: const EdgeInsets.only(left: 12, right: 8),
+        horizontalTitleGap: 10,
+        minLeadingWidth: 22,
+        leading: Icon(section.icon, size: 21),
+        title: Text(
+          list?.name ?? section.label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+        ),
+        trailing: list != null
+            ? IconButton(
+                key: ValueKey('remove-list-${list.id}'),
+                tooltip: 'Удалить список',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.more_horiz, size: 20),
+                onPressed: () => _removeList(list),
+              )
+            : count > 0
+            ? Text('$count', style: theme.textTheme.labelMedium)
+            : null,
+        onTap: () => _select(section, list?.id),
+      );
+    }
+
+    return Material(
+      color: colors.surfaceContainerLow,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 24, 16, 20),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.check_circle_rounded,
+                  color: colors.primary,
+                  size: 28,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'DoTo',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.8,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: [
+                for (final section in _Section.values)
+                  if (section != _Section.custom) item(section),
+                const Divider(height: 32, indent: 10, endIndent: 10),
+                Padding(
+                  padding: const EdgeInsets.only(left: 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Списки',
+                          style: theme.textTheme.titleSmall,
+                        ),
+                      ),
+                      IconButton(
+                        key: const ValueKey('add-list'),
+                        tooltip: 'Новый список',
+                        onPressed: _addList,
+                        icon: const Icon(Icons.add_rounded, size: 22),
+                      ),
+                    ],
+                  ),
+                ),
+                for (final list in _lists) item(_Section.custom, list: list),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            key: const ValueKey('theme-toggle'),
+            leading: Icon(
+              widget.paper
+                  ? Icons.dark_mode_outlined
+                  : Icons.light_mode_outlined,
+            ),
+            title: Text(widget.paper ? 'Графит' : 'Бумага'),
+            onTap: widget.toggleTheme,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _header(bool wide) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(wide ? 22 : 6, 12, 8, 12),
+      child: Row(
+        children: [
+          if (!wide)
+            IconButton(
+              key: const ValueKey('open-menu'),
+              tooltip: 'Разделы',
+              icon: const Icon(Icons.menu_rounded),
+              onPressed: () => _scaffold.currentState?.openDrawer(),
+            ),
+          Expanded(
+            child: Text(
+              _heading,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.5,
+              ),
+            ),
+          ),
+          IconButton(
+            key: const ValueKey('toggle-search'),
+            tooltip: _searching ? 'Закрыть поиск' : 'Поиск',
+            icon: Icon(_searching ? Icons.close_rounded : Icons.search_rounded),
+            onPressed: () {
+              setState(() {
+                _searching = !_searching;
+                if (!_searching) _search.clear();
+              });
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _composer() {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      color: colors.surface,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _quick,
+          builder: (context, value, child) {
+            final draft = value.text.trim().isEmpty ? null : _parse(value.text);
+            final preview = <String>[
+              if (draft?.date != null) _dateLabel(draft!.date!),
+              if (draft?.minutes != null) _clock(draft!.minutes!),
+              if (draft?.priority != null) 'P${draft!.priority}',
+              if (draft != null) ...draft.tags.map((tag) => '#$tag'),
+            ];
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (preview.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                    child: Text(
+                      preview.join('  ·  '),
+                      key: const ValueKey('quick-preview'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(
+                        context,
+                      ).textTheme.labelMedium?.copyWith(color: colors.primary),
+                    ),
+                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('quick-add'),
+                        controller: _quick,
+                        textInputAction: TextInputAction.done,
+                        decoration: InputDecoration(
+                          hintText: 'Добавить задачу',
+                          suffixIcon: IconButton(
+                            key: const ValueKey('quick-details'),
+                            tooltip: 'Открыть подробности',
+                            icon: const Icon(Icons.tune_rounded, size: 21),
+                            onPressed: () => _open(_parse(_quick.text)),
+                          ),
+                        ),
+                        onSubmitted: (text) => _save(_parse(text)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      key: const ValueKey('quick-submit'),
+                      tooltip: 'Добавить задачу',
+                      icon: const Icon(Icons.add_rounded),
+                      onPressed: () => _save(_parse(_quick.text)),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _taskTile(TaskEntry task) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final selected = _draft?.original?.id == task.id;
+    final listName = _listName(task.listId);
+    final details = <String>[
+      if (task.dueDate != null &&
+          _section != _Section.today &&
+          _section != _Section.upcoming)
+        _dateLabel(task.dueDate!),
+      if (task.dueMinutes != null) _clock(task.dueMinutes!),
+      if (task.priority != null) 'P${task.priority}',
+      if (task.recurrence != 'none')
+        _recurrences[task.recurrence] ?? task.recurrence,
+      if (listName != null && _section != _Section.custom) listName,
+      ...task.tags.map((tag) => '#$tag'),
+    ];
+    return Material(
+      key: ValueKey('task-${task.id}'),
+      color: selected
+          ? colors.primary.withValues(alpha: 0.09)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: task.deleted ? null : () => _open(_Draft.edit(task)),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          child: Row(
+            children: [
+              if (task.deleted)
+                const SizedBox(
+                  width: 48,
+                  child: Icon(Icons.delete_outline_rounded, size: 20),
+                )
+              else
+                Checkbox(
+                  key: ValueKey('complete-${task.id}'),
+                  value: task.completed,
+                  shape: const CircleBorder(),
+                  onChanged: (value) {
+                    if (value != null) _complete(task, value);
+                  },
+                ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      task.title,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyLarge?.copyWith(
+                        decoration: task.completed
+                            ? TextDecoration.lineThrough
+                            : null,
+                        color: task.completed
+                            ? colors.onSurfaceVariant
+                            : colors.onSurface,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    if (details.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        details.join('  ·  '),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              IconButton(
+                key: ValueKey(
+                  '${task.deleted ? 'restore' : 'trash'}-${task.id}',
+                ),
+                tooltip: task.deleted ? 'Восстановить' : 'В корзину',
+                icon: Icon(
+                  task.deleted
+                      ? Icons.restore_rounded
+                      : Icons.delete_outline_rounded,
+                  size: 20,
+                ),
+                color: colors.onSurfaceVariant,
+                onPressed: () => _delete(task, !task.deleted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String? _group(TaskEntry task) {
+    if (_section == _Section.today) {
+      return task.dueMinutes == null ? 'Без времени' : 'По времени';
+    }
+    if (_section == _Section.upcoming && task.dueDate != null) {
+      return _dateLabel(task.dueDate!);
+    }
+    return null;
+  }
+
+  Widget _checklist(List<TaskEntry> tasks) {
+    final theme = Theme.of(context);
+    if (!_loaded && _busy) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (tasks.isEmpty) {
+      final empty = _search.text.trim().isNotEmpty
+          ? 'Ничего не найдено'
+          : switch (_section) {
+              _Section.today => 'На сегодня задач нет',
+              _Section.upcoming => 'Нет предстоящих задач',
+              _Section.completed => 'Здесь появятся завершённые задачи',
+              _Section.trash => 'Корзина пуста',
+              _Section.inbox => 'Во входящих пусто',
+              _Section.all || _Section.custom => 'Задач пока нет',
+            };
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                _search.text.trim().isEmpty
+                    ? Icons.done_all_rounded
+                    : Icons.search_off_rounded,
+                size: 40,
+                color: theme.colorScheme.outline,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                empty,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return ListView.builder(
+      key: ValueKey('tasks-${_section.name}-${_listId ?? ''}'),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+      itemCount: tasks.length,
+      itemBuilder: (context, index) {
+        final task = tasks[index];
+        final group = _group(task);
+        final start =
+            group != null && (index == 0 || _group(tasks[index - 1]) != group);
+        return Column(
+          key: ValueKey('row-${task.id}'),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (start)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 16, 12, 7),
+                child: Text(
+                  group,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            _taskTile(task),
+            const Divider(height: 1, indent: 48, endIndent: 12),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _middle(bool wide, String today) {
+    final tasks = _visible(today);
+    return Column(
+      children: [
+        _header(wide),
+        if (_searching)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            child: TextField(
+              key: const ValueKey('search'),
+              controller: _search,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: 'Поиск в разделе',
+                prefixIcon: Icon(Icons.search_rounded),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+        const Divider(height: 1),
+        Expanded(child: _checklist(tasks)),
+        if (_section != _Section.completed && _section != _Section.trash) ...[
+          const Divider(height: 1),
+          _composer(),
+        ],
+      ],
+    );
+  }
+
+  Widget _details(bool wide) {
+    final draft = _draft;
+    final theme = Theme.of(context);
+    if (draft == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.subject_rounded,
+                size: 36,
+                color: theme.colorScheme.outline,
+              ),
+              const SizedBox(height: 12),
+              Text('Выберите задачу', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 6),
+              Text(
+                'Здесь можно изменить её детали',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return _Editor(
+      key: ObjectKey(draft),
+      draft: draft,
+      lists: _lists,
+      wide: wide,
+      onClose: _closeEditor,
+      onSave: () => _save(draft),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final wide = width >= 900;
+    final editing = !wide && _draft != null;
+    final today = _day(DateTime.now());
+    final colors = Theme.of(context).colorScheme;
+    return PopScope<Object?>(
+      canPop: !editing,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && editing) _closeEditor();
+      },
+      child: Scaffold(
+        key: _scaffold,
+        resizeToAvoidBottomInset: true,
+        drawer: wide || editing
+            ? null
+            : Drawer(width: 286, child: SafeArea(child: _navigation(today))),
+        body: SafeArea(
+          child: Column(
+            children: [
+              if (_error != null)
+                Material(
+                  color: colors.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _error!,
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: colors.onErrorContainer),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => _run(),
+                          child: const Text('Обновить'),
+                        ),
+                        IconButton(
+                          tooltip: 'Закрыть',
+                          onPressed: () => setState(() => _error = null),
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: AbsorbPointer(
+                  absorbing: _busy,
+                  child: wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              width: width >= 1150 ? 240 : 212,
+                              child: _navigation(today),
+                            ),
+                            const VerticalDivider(width: 1),
+                            Expanded(child: _middle(true, today)),
+                            const VerticalDivider(width: 1),
+                            SizedBox(
+                              width: width >= 1150 ? 352 : 300,
+                              child: Material(
+                                color: colors.surfaceContainer,
+                                child: _details(true),
+                              ),
+                            ),
+                          ],
+                        )
+                      : editing
+                      ? _details(false)
+                      : _middle(false, today),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Editor extends StatefulWidget {
+  const _Editor({
+    super.key,
+    required this.draft,
+    required this.lists,
+    required this.wide,
+    required this.onClose,
+    required this.onSave,
+  });
+
+  final _Draft draft;
+  final List<TaskListEntry> lists;
+  final bool wide;
+  final VoidCallback onClose;
+  final VoidCallback onSave;
+
+  @override
+  State<_Editor> createState() => _EditorState();
+}
+
+class _EditorState extends State<_Editor> {
+  _Draft get draft => widget.draft;
+
+  Future<void> _pickDate() async {
+    final initial = DateTime.tryParse(draft.date ?? '') ?? DateTime.now();
+    final result = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(initial.year < 1900 ? initial.year : 1900),
+      lastDate: DateTime(initial.year > 2200 ? initial.year : 2200, 12, 31),
+      helpText: 'Выберите дату',
+      cancelText: 'Отмена',
+      confirmText: 'Готово',
+      fieldLabelText: 'Дата',
+      errorFormatText: 'Проверьте формат даты',
+      errorInvalidText: 'Недопустимая дата',
+    );
+    if (!mounted || result == null) return;
+    setState(() => draft.date = _day(result));
+  }
+
+  Future<void> _pickTime() async {
+    final minutes = draft.minutes;
+    final result = await showTimePicker(
+      context: context,
+      initialTime: minutes == null
+          ? TimeOfDay.now()
+          : TimeOfDay(hour: minutes ~/ 60, minute: minutes % 60),
+      helpText: 'Выберите время',
+      cancelText: 'Отмена',
+      confirmText: 'Готово',
+      hourLabelText: 'Часы',
+      minuteLabelText: 'Минуты',
+      errorInvalidText: 'Проверьте время',
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+        child: child!,
+      ),
+    );
+    if (!mounted || result == null) return;
+    setState(() {
+      draft.minutes = result.hour * 60 + result.minute;
+      draft.date ??= _day(DateTime.now());
+    });
+  }
+
+  Widget _picker({
+    required String name,
+    required IconData icon,
+    required String label,
+    required VoidCallback pick,
+    required VoidCallback? clear,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: OutlinedButton.icon(
+            key: ValueKey('edit-$name'),
+            style: OutlinedButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              minimumSize: const Size(0, 48),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            onPressed: pick,
+            icon: Icon(icon, size: 20),
+            label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+        ),
+        if (clear != null)
+          IconButton(
+            key: ValueKey('clear-$name'),
+            tooltip: 'Очистить',
+            onPressed: clear,
+            icon: const Icon(Icons.close_rounded, size: 20),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final priorities = <int>{
+      0,
+      1,
+      2,
+      3,
+      4,
+      if (draft.priority != null) draft.priority!,
+    };
+    final recurrences = <String, String>{
+      ..._recurrences,
+      if (!_recurrences.containsKey(draft.recurrence))
+        draft.recurrence: draft.recurrence,
+    };
+    final listId = widget.lists.any((list) => list.id == draft.listId)
+        ? draft.listId
+        : null;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 12, 12, 12),
+          child: Row(
+            children: [
+              IconButton(
+                key: const ValueKey('close-editor'),
+                tooltip: 'Закрыть',
+                onPressed: widget.onClose,
+                icon: Icon(
+                  widget.wide ? Icons.close_rounded : Icons.arrow_back_rounded,
+                ),
+              ),
+              Expanded(
+                child: Text(
+                  draft.original == null ? 'Новая задача' : 'Детали задачи',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.all(16),
+            children: [
+              TextFormField(
+                key: const ValueKey('edit-title'),
+                initialValue: draft.title,
+                textCapitalization: TextCapitalization.sentences,
+                minLines: 1,
+                maxLines: 4,
+                decoration: const InputDecoration(labelText: 'Название'),
+                style: theme.textTheme.titleMedium,
+                onChanged: (value) => draft.title = value,
+              ),
+              const SizedBox(height: 14),
+              TextFormField(
+                key: const ValueKey('edit-notes'),
+                initialValue: draft.notes,
+                minLines: 3,
+                maxLines: 8,
+                keyboardType: TextInputType.multiline,
+                decoration: const InputDecoration(
+                  labelText: 'Заметки',
+                  alignLabelWithHint: true,
+                ),
+                onChanged: (value) => draft.notes = value,
+              ),
+              const SizedBox(height: 20),
+              _picker(
+                name: 'date',
+                icon: Icons.calendar_today_outlined,
+                label: draft.date == null
+                    ? 'Выбрать дату'
+                    : _dateLabel(draft.date!),
+                pick: _pickDate,
+                clear: draft.date == null
+                    ? null
+                    : () {
+                        setState(() {
+                          draft.date = null;
+                          draft.minutes = null;
+                        });
+                      },
+              ),
+              const SizedBox(height: 10),
+              _picker(
+                name: 'time',
+                icon: Icons.schedule_rounded,
+                label: draft.minutes == null
+                    ? 'Указать время'
+                    : _clock(draft.minutes!),
+                pick: _pickTime,
+                clear: draft.minutes == null
+                    ? null
+                    : () => setState(() => draft.minutes = null),
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<int>(
+                key: const ValueKey('edit-priority'),
+                initialValue: draft.priority ?? 0,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Приоритет'),
+                items: [
+                  for (final priority in priorities)
+                    DropdownMenuItem<int>(
+                      value: priority,
+                      child: Text(
+                        priority == 0 ? 'Без приоритета' : 'P$priority',
+                      ),
+                    ),
+                ],
+                onChanged: (value) =>
+                    draft.priority = value == 0 ? null : value,
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                key: const ValueKey('edit-recurrence'),
+                initialValue: draft.recurrence,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Повторение'),
+                items: [
+                  for (final entry in recurrences.entries)
+                    DropdownMenuItem<String>(
+                      value: entry.key,
+                      child: Text(entry.value, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null) draft.recurrence = value;
+                },
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                key: const ValueKey('edit-list'),
+                initialValue: listId ?? '',
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Список'),
+                items: [
+                  const DropdownMenuItem<String>(
+                    value: '',
+                    child: Text('Входящие'),
+                  ),
+                  for (final list in widget.lists)
+                    DropdownMenuItem<String>(
+                      value: list.id,
+                      child: Text(list.name, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (value) => draft.listId = value == '' ? null : value,
+              ),
+              const SizedBox(height: 14),
+              TextFormField(
+                key: const ValueKey('edit-tags'),
+                initialValue: draft.tags.join(', '),
+                decoration: const InputDecoration(
+                  labelText: 'Метки через запятую',
+                ),
+                onChanged: (value) {
+                  draft.tags = value
+                      .split(',')
+                      .map((tag) => tag.trim().replaceFirst(RegExp(r'^#'), ''))
+                      .where((tag) => tag.isNotEmpty)
+                      .toSet()
+                      .toList();
+                },
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: FilledButton.icon(
+              key: const ValueKey('save-task'),
+              onPressed: widget.onSave,
+              icon: const Icon(Icons.check_rounded),
+              label: Text(
+                draft.original == null ? 'Создать задачу' : 'Сохранить',
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
