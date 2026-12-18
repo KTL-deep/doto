@@ -50,9 +50,6 @@ String _iso(DateTime date) =>
 String _dateLabel(DateTime date) =>
     '${date.day} ${_monthsGenitive[date.month - 1]} ${date.year}';
 
-String _timeLabel(int minutes) =>
-    '${_two(minutes ~/ 60)}:${_two(minutes % 60)}';
-
 DateTime _shiftDay(DateTime date, int offset) =>
     DateTime(date.year, date.month, date.day + offset);
 
@@ -264,7 +261,8 @@ class _DayPlannerState extends State<DayPlanner> {
 
     int? previousHour;
     for (final task in entries) {
-      final minutes = task.dueMinutes;
+      final continuing = task.dueDate != _iso(_day);
+      final minutes = continuing ? 0 : task.dueMinutes;
       if (minutes != null && minutes ~/ 60 != previousHour) {
         final hour = minutes ~/ 60;
         previousHour = hour;
@@ -291,7 +289,9 @@ class _DayPlannerState extends State<DayPlanner> {
           ),
         );
       }
-      result.add(_TaskRow(task: task, onOpen: widget.onOpen));
+      result.add(
+        _TaskRow(task: task, onOpen: widget.onOpen, continuing: continuing),
+      );
     }
     return result;
   }
@@ -302,8 +302,10 @@ class _DayPlannerState extends State<DayPlanner> {
     final untimed = <TaskEntry>[];
     final byMinute = <int, List<TaskEntry>>{};
     for (final task in widget.tasks) {
-      if (task.deleted || task.completed || task.dueDate != date) continue;
-      final minutes = task.dueMinutes;
+      if (task.deleted || task.completed) continue;
+      final continuing = task.dueDate != date;
+      if (continuing && task.continuationDate != date) continue;
+      final minutes = continuing ? 0 : task.dueMinutes;
       if (minutes == null) {
         untimed.add(task);
       } else {
@@ -393,7 +395,12 @@ class _DayPlannerState extends State<DayPlanner> {
 }
 
 class _TaskRow extends StatelessWidget {
-  const _TaskRow({required this.task, required this.onOpen});
+  const _TaskRow({
+    required this.task,
+    required this.onOpen,
+    required this.continuing,
+  });
+  final bool continuing;
 
   final TaskEntry task;
   final ValueChanged<TaskEntry> onOpen;
@@ -423,12 +430,14 @@ class _TaskRow extends StatelessWidget {
                 ),
                 child: Row(
                   children: [
-                    if (minutes != null) ...[
-                      Text(
-                        _timeLabel(minutes),
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: colors.primary,
+                    if (minutes != null || task.durationMinutes != null) ...[
+                      Flexible(
+                        child: Text(
+                          task.scheduleLabel(continuation: continuing),
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: colors.primary,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 14),

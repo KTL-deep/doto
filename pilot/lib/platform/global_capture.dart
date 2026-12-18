@@ -39,10 +39,23 @@ class GlobalCapture {
   CaptureShortcut get active => _active;
   bool _disposed = false;
 
-  Future<String?> start(VoidCallback onActivated) async {
+  Future<String?> start(
+    VoidCallback onActivated, {
+    Future<String?> Function(String)? onSubmit,
+  }) async {
     final channel = _channel;
     if (channel == null || _disposed) return null;
     channel.setMethodCallHandler((call) async {
+      if (call.method == 'submit' && onSubmit != null) {
+        if (_disposed || _active == CaptureShortcut.off) {
+          throw PlatformException(code: 'inactive');
+        }
+        final error = await onSubmit(call.arguments as String);
+        if (error != null) {
+          throw PlatformException(code: 'save', message: error);
+        }
+        return null;
+      }
       if (call.method != 'activated') throw MissingPluginException();
       if (!_disposed && _active != CaptureShortcut.off) onActivated();
       return null;

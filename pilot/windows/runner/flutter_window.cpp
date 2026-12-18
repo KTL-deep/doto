@@ -1,4 +1,5 @@
 #include "flutter_window.h"
+#include <flutter/method_result_functions.h>
 
 #include <flutter/standard_method_codec.h>
 
@@ -216,7 +217,126 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 
 FlutterWindow::~FlutterWindow() { ResetCapture(); }
 
+// A modeless, unowned window keeps the Flutter frame minimized or in
+// the background. The existing Dart isolate is the only database writer.
+bool FlutterWindow::HandleCaptureMessage(MSG* message) {
+  const HWND dialog = quick_dialog_;
+  if (!dialog || (message->hwnd != dialog && !IsChild(dialog, message->hwnd))) {
+    return false;
+  }
+  if (message->message == WM_KEYDOWN && message->wParam == VK_RETURN) {
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    return true;
+  }
+  return IsDialogMessageW(dialog, message) != FALSE;
+}
+
+void FlutterWindow::OpenCapture() {
+  if (!quick_dialog_) {
+    // DLGTEMPLATE is followed by three zero WORDs (menu, class, title).
+    struct alignas(4) EmptyDialog {
+      DLGTEMPLATE dialog;
+      WORD menu, window_class, title;
+    } spec{};
+    spec.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER;
+    spec.dialog.dwExtendedStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    spec.dialog.cx = 260;
+    spec.dialog.cy = 32;
+    quick_dialog_ = CreateDialogIndirectParamW(
+        GetModuleHandleW(nullptr), &spec.dialog, nullptr, QuickProc,
+        reinterpret_cast<LPARAM>(this));
+  }
+  if (quick_dialog_) {
+    ShowWindow(quick_dialog_, SW_SHOWNORMAL);
+    SetForegroundWindow(quick_dialog_);
+    SetFocus(GetDlgItem(quick_dialog_, 100));
+  }
+}
+
+INT_PTR CALLBACK FlutterWindow::QuickProc(HWND dialog, UINT message,
+                                         WPARAM wp, LPARAM lp) {
+  auto* self = reinterpret_cast<FlutterWindow*>(
+      GetWindowLongPtrW(dialog, DWLP_USER));
+  if (message == WM_INITDIALOG) {
+    SetWindowLongPtrW(dialog, DWLP_USER, lp);
+    SetWindowTextW(dialog, L"DoTo \u00b7 \u0412\u0445\u043e\u0434\u044f\u0449\u0438\u0435");
+    RECT bounds{};
+    GetClientRect(dialog, &bounds);
+    const int pad = bounds.bottom / 5;
+    const int button = bounds.right / 4;
+    auto child = [&](int id, LPCWSTR type, LPCWSTR label, DWORD style,
+                     int x, int width) {
+      HWND control = CreateWindowExW(
+          id == 100 ? WS_EX_CLIENTEDGE : 0, type, label,
+          WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, x, pad, width,
+          bounds.bottom - 2 * pad, dialog,
+          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+          GetModuleHandleW(nullptr), nullptr);
+      SendMessageW(control, WM_SETFONT,
+                   reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+      return control;
+    };
+    HWND input = child(100, L"EDIT", L"", ES_AUTOHSCROLL, pad,
+                       bounds.right - button - 3 * pad);
+    child(IDOK, L"BUTTON", L"\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c",
+          BS_DEFPUSHBUTTON, bounds.right - button - pad, button);
+    SetFocus(input);
+    return FALSE;
+  }
+  if (!self) return FALSE;
+  if (message == WM_NCDESTROY) {
+    self->quick_dialog_ = nullptr;
+    return FALSE;
+  }
+  if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+    if (IsWindowEnabled(GetDlgItem(dialog, IDOK))) DestroyWindow(dialog);
+    return TRUE;
+  }
+  if (message != WM_COMMAND || LOWORD(wp) != IDOK) return FALSE;
+  const HWND input = GetDlgItem(dialog, 100);
+  const HWND button = GetDlgItem(dialog, IDOK);
+  if (!IsWindowEnabled(button) || !self->capture_channel_) return TRUE;
+  std::wstring text(static_cast<size_t>(GetWindowTextLengthW(input)) + 1, L'\0');
+  const int length = GetWindowTextW(input, text.data(), static_cast<int>(text.size()));
+  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                                       length, nullptr, 0, nullptr, nullptr);
+  if (size <= 0) {
+    SetFocus(input);
+    return TRUE;
+  }
+  std::string utf8(static_cast<size_t>(size), '\0');
+  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length,
+                      utf8.data(), size, nullptr, nullptr);
+  EnableWindow(button, FALSE);
+  SendMessageW(input, EM_SETREADONLY, TRUE, 0);
+  auto fail = [dialog, input, button](const std::string& error) {
+    if (!IsWindow(dialog) || GetDlgItem(dialog, 100) != input) return;
+    std::wstring title(error.size() + 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, error.c_str(), -1, title.data(),
+                        static_cast<int>(title.size()));
+    SetWindowTextW(dialog, title.c_str());
+    SendMessageW(input, EM_SETREADONLY, FALSE, 0);
+    EnableWindow(button, TRUE);
+    SetFocus(input);
+  };
+  using Value = flutter::EncodableValue;
+  self->capture_channel_->InvokeMethod(
+      "submit", std::make_unique<Value>(utf8),
+      std::make_unique<flutter::MethodResultFunctions<Value>>(
+          [dialog, input](const Value*) {
+            if (IsWindow(dialog) && GetDlgItem(dialog, 100) == input) {
+              DestroyWindow(dialog);
+            }
+          },
+          [fail](const std::string&, const std::string& error, const Value*) {
+            fail(error.empty() ? "DoTo: save failed" : error);
+          },
+          [fail]() { fail("DoTo: capture unavailable"); }));
+  return TRUE;
+}
+
 void FlutterWindow::ResetCapture() {
+  if (quick_dialog_) DestroyWindow(quick_dialog_);
   if (capture_channel_) {
     capture_channel_->SetMethodCallHandler(nullptr);
     capture_channel_.reset();
@@ -412,11 +532,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (message == WM_HOTKEY && hwnd == capture_window_ && hotkey_id_ != 0 &&
       wparam == static_cast<WPARAM>(hotkey_id_) && capture_channel_) {
-    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-    SetForegroundWindow(hwnd);
-    if (capture_channel_ && wparam == static_cast<WPARAM>(hotkey_id_)) {
-      capture_channel_->InvokeMethod("activated", nullptr);
-    }
+    OpenCapture();
     return 0;
   }
 

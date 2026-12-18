@@ -8,6 +8,7 @@ class _Task extends Fake implements TaskEntry {
     this.title,
     this.dueDate, {
     this.dueMinutes,
+    this.durationMinutes,
     this.completed = false,
     this.deleted = false,
   });
@@ -18,6 +19,8 @@ class _Task extends Fake implements TaskEntry {
   final String? dueDate;
   @override
   final int? dueMinutes;
+  @override
+  final int? durationMinutes;
   @override
   final bool completed;
   @override
@@ -65,6 +68,36 @@ void _expectMobileTarget(WidgetTester tester, Finder target) {
 }
 
 void main() {
+  testWidgets('continuation across New Year excludes an exact midnight end', (
+    tester,
+  ) async {
+    final night = _Task(
+      'Night',
+      '2027-12-31',
+      dueMinutes: 1410,
+      durationMinutes: 90,
+    );
+    final edge = _Task(
+      'Edge',
+      '2027-12-31',
+      dueMinutes: 1410,
+      durationMinutes: 30,
+    );
+    expect(night.scheduleLabel(), '23:30–01:00 (+1)');
+    expect(edge.continuationDate, isNull);
+    TaskEntry? opened;
+    await _showPlanner(
+      tester,
+      date: DateTime(2028, 1, 1),
+      tasks: [night, edge],
+      onOpen: (t) => opened = t,
+      size: const Size(360, 800),
+    );
+    expect(find.text('00:00–01:00'), findsOneWidget);
+    expect(find.text('Edge'), findsNothing);
+    await tester.tap(find.text('Night'));
+    expect(opened, same(night));
+  });
   testWidgets('Sorts times, groups hours and separates untimed tasks', (
     tester,
   ) async {

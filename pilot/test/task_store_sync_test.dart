@@ -112,11 +112,12 @@ void main() {
     await store.restoreBackup(input, apply: true);
     final before = await store.exportBackup();
     await store.close();
-    // Reconstruct v1 by removing the sole v2 schema addition. This retains
+    // Reconstruct v1 by removing schema additions from versions 2–4. This retains
     // the actual v1 task schema, indexes, foreign keys and populated rows.
     final db = await factory.openDatabase(path);
     try {
       await db.execute('DROP TABLE _task_sync_state');
+      await db.execute('ALTER TABLE tasks DROP COLUMN duration_minutes');
       await db.execute('ALTER TABLE tasks DROP COLUMN matrix_quadrant');
       await db.execute('ALTER TABLE tasks DROP COLUMN board_stage');
       await db.execute('ALTER TABLE tasks DROP COLUMN subtasks');
