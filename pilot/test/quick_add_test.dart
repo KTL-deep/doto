@@ -6,6 +6,41 @@ void main() {
 
   QuickAdd parse(String input) => parseQuickAdd(input, now: now);
 
+  test('recurrence works alongside dates, times, tags and priorities', () {
+    for (final entry in const {
+      '*daily': 'daily',
+      '*Ежедневно': 'daily',
+      '*WEEKLY': 'weekly',
+      '*еженедельно': 'weekly',
+      '*monthly': 'monthly',
+      '*ежемесячно': 'monthly',
+    }.entries) {
+      final result = parse('Тест ${entry.key} ^завтра @09:30 #дом !2');
+      expect(result.title, 'Тест');
+      expect(result.recurrence, entry.value);
+      expect(result.date, DateTime(2026, 12, 18));
+      expect(result.hour, 9);
+      expect(result.minute, 30);
+      expect(result.priority, 2);
+      expect(result.tags, ['дом']);
+    }
+  });
+
+  test('only the first valid standalone recurrence marker is consumed', () {
+    const text = 'Тест *unknown x*daily *weekly,';
+    expect(parse(text).recurrence, 'none');
+    final result = parse('$text *monthly *daily');
+    expect(result.title, '$text *daily');
+    expect(result.recurrence, 'monthly');
+    expect(parse('*daily').title, isEmpty);
+  });
+
+  test('tag extraction keeps links and internal hashes intact', () {
+    const text = 'План  https://example.test/q#дом слово#тег #тег!';
+    final parsed = parse('#Дом $text #дом #ДОМ #Сад_1');
+    expect(parsed.title, text);
+    expect(parsed.tags, ['Дом', 'Сад_1']);
+  });
   group('Russian quick capture', () {
     test('parses the supplied example', () {
       final result = parse('Позвонить заказчику ^сегодня @14:30 #работа');
@@ -30,10 +65,10 @@ void main() {
       expect(result.tags, ['Дом', 'Покупки']);
     });
 
-    test('normalizes whitespace between retained tokens', () {
+    test('keeps unrelated whitespace when removing markers', () {
       final result = parse('  Купить\t#дом\n  хлеб   и\r\nмолоко  ');
 
-      expect(result.title, 'Купить хлеб и молоко');
+      expect(result.title, 'Купить хлеб   и\r\nмолоко');
       expect(result.tags, ['дом']);
     });
 

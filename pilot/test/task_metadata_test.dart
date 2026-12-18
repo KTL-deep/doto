@@ -222,7 +222,48 @@ void main() {
     expect((await store.tasks()).single.subtasks, isEmpty);
   });
 
-  for (final version in [1, 2]) {
+  test(
+    'duration survives restart, recurrence, mixed v3 and v2 restore',
+    () async {
+      final task = await store.createTask(
+        title: 'Night',
+        dueDate: '2028-02-29',
+        dueMinutes: 1410,
+        recurrence: 'daily',
+      );
+      final old = await store.exportBackup();
+      await store.saveTask(task.copyWith(durationMinutes: 90));
+      await store.close();
+      store = await TaskStore.open(databaseFactoryFfi, path);
+      final saved = (await store.tasks()).single;
+      expect(saved.durationMinutes, 90);
+      await store.saveTask(saved.copyWith(completed: true));
+      expect((await store.tasks()).map((t) => t.durationMinutes), [90, 90]);
+      await store.createTask(title: 'No duration');
+      final mixed = await store.exportBackup();
+      expect(jsonDecode(mixed)['version'], 3);
+      await store.restoreBackup(old, apply: true);
+      expect((await store.tasks()).single.durationMinutes, isNull);
+      await store.restoreBackup(mixed, apply: true);
+      expect((await store.tasks()).map((t) => t.durationMinutes), [
+        90,
+        90,
+        null,
+      ]);
+      final bad = jsonDecode(mixed);
+      bad['tasks'][0]['duration_minutes'] = 1440;
+      await expectLater(
+        store.restoreBackup(jsonEncode(bad), apply: true),
+        throwsFormatException,
+      );
+      expect(await store.exportBackup(), mixed);
+      await expectLater(
+        store.saveTask(saved.copyWith(durationMinutes: 0)),
+        throwsRangeError,
+      );
+    },
+  );
+  for (final version in [1, 2, 3]) {
     test('SQLite v$version upgrades in place without losing rows', () async {
       final oldPath = '${directory.path}/old$version.db';
       final db = await databaseFactoryFfi.openDatabase(oldPath);
@@ -259,6 +300,15 @@ void main() {
             await db.execute(item['sql'] as String);
           }
         }
+        if (version == 3) {
+          await db.execute(
+            "ALTER TABLE tasks ADD COLUMN subtasks TEXT NOT NULL DEFAULT '[]'",
+          );
+          await db.execute(
+            "ALTER TABLE tasks ADD COLUMN board_stage TEXT NOT NULL DEFAULT 'todo'",
+          );
+          await db.execute('ALTER TABLE tasks ADD COLUMN matrix_quadrant TEXT');
+        }
         await db.insert('task_lists', {'id': 'list', 'name': 'Work'});
         await db.insert('tasks', {
           'id': 'legacy',
@@ -290,7 +340,11 @@ void main() {
         expect(task.matrixQuadrant, isNull);
         expect((await upgraded.lists()).single.name, 'Work');
         await upgraded.captureSyncState();
-        await upgraded.saveTask(task.copyWith(boardStage: 'doing'));
+        expect(task.durationMinutes, isNull);
+        await upgraded.saveTask(
+          task.copyWith(boardStage: 'doing', durationMinutes: 45),
+        );
+        expect((await upgraded.tasks()).single.durationMinutes, 45);
         expect((await upgraded.tasks()).single.boardStage, 'doing');
       } finally {
         await upgraded.close();

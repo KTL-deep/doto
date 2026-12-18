@@ -353,6 +353,46 @@ void main() {
     },
   );
 
+  test(
+    'mixed duration and legacy rows synchronize in both directions',
+    () async {
+      final root = await _ownedTempDirectory();
+      final remote = _MemoryCollection();
+      final a = await _Replica.open(root, 'duration-a', remote);
+      final b = await _Replica.open(root, 'duration-b', remote);
+      final task = await a.store.createTask(
+        title: 'Night',
+        dueMinutes: 1430,
+        dueDate: '2028-12-31',
+      );
+      await a.store.createTask(title: 'Plain');
+      final id = (await a.create()).datasetId!;
+      _expectSynced(await b.join(id), id);
+      await a.store.saveTask(task.copyWith(durationMinutes: 80));
+      _expectSynced(await a.sync(), id);
+      _expectSynced(await b.sync(), id);
+      final received = (await b.store.tasks()).singleWhere(
+        (t) => t.id == task.id,
+      );
+      expect(received.durationMinutes, 80);
+      expect(
+        (await b.store.tasks())
+            .singleWhere((t) => t.id != task.id)
+            .durationMinutes,
+        isNull,
+      );
+      await b.store.saveTask(received.copyWith(durationMinutes: null));
+      _expectSynced(await b.sync(), id);
+      _expectSynced(await a.sync(), id);
+      expect(
+        (await a.store.tasks())
+            .singleWhere((t) => t.id == task.id)
+            .durationMinutes,
+        isNull,
+      );
+      expect(jsonDecode(await a.store.exportBackup())['version'], 2);
+    },
+  );
   for (final seeded in [false, true]) {
     test('real SQLite replicas round-trip from ${seeded ? 'nonempty' : 'empty'} '
         'creation, retain competing revisions and reject rollback', () async {

@@ -67,7 +67,7 @@ void main() {
           isTrue,
         );
 
-        await tester.enterText(input, 'Hotkey QA @14:30 #work');
+        await tester.enterText(input, 'Hotkey QA @14:30 #work *monthly');
         await tester.testTextInput.receiveAction(TextInputAction.done);
         await tester.pumpAndSettle();
 
@@ -76,6 +76,7 @@ void main() {
         expect(tasks.single.title, 'Hotkey QA');
         expect(tasks.single.listId, isNull);
         expect(tasks.single.dueMinutes, 870);
+        expect(tasks.single.recurrence, 'monthly');
         await tester.pumpAndSettle();
         expect(input, findsNothing);
 

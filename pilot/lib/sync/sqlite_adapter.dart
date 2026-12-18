@@ -487,7 +487,7 @@ final class _Backup {
     if (root is! Map<String, dynamic> ||
         root['magic'] != 'doto-backup' ||
         root['version'] is! int ||
-        (root['version'] != 1 && root['version'] != 2) ||
+        (!const {1, 2, 3}.contains(root['version'])) ||
         root.length != 4) {
       throw const FormatException('Unsupported SQLite backup');
     }
@@ -510,6 +510,8 @@ final class _Backup {
     final lists = rows('lists', _validateList);
     final tasks = rows('tasks', _validateTask);
     for (final task in tasks.values) {
+      // Avoid a new revision for untouched tasks when a peer adds a duration.
+      if (task['duration_minutes'] == null) task.remove('duration_minutes');
       final list = task['list_id'];
       if (list != null && !lists.containsKey(list)) {
         throw const FormatException('Dangling local list reference');
@@ -518,16 +520,29 @@ final class _Backup {
     return _Backup(lists, tasks, version: root['version'] as int);
   }
 
-  String encode({required int version}) => jsonEncode({
-    'magic': 'doto-backup',
-    'version': version,
-    'lists': [
-      for (final id in lists.keys.toList()..sort()) _canonical(lists[id]),
-    ],
-    'tasks': [
-      for (final id in tasks.keys.toList()..sort()) _canonical(tasks[id]),
-    ],
-  });
+  String encode({required int version}) {
+    final hasDuration = tasks.values.any(
+      (row) => row['duration_minutes'] != null,
+    );
+    return jsonEncode({
+      'magic': 'doto-backup',
+      'version': hasDuration
+          ? 3
+          : version == 3
+          ? 2
+          : version,
+      'lists': [
+        for (final id in lists.keys.toList()..sort()) _canonical(lists[id]),
+      ],
+      'tasks': [
+        for (final id in tasks.keys.toList()..sort())
+          _canonical({
+            if (hasDuration) 'duration_minutes': null,
+            ...tasks[id]!,
+          }),
+      ],
+    });
+  }
 }
 
 void _validateList(_Row row) {
@@ -539,6 +554,11 @@ void _validateList(_Row row) {
 }
 
 void _validateTask(_Row row) {
+  final duration = row['duration_minutes'];
+  if (duration != null &&
+      (duration is! int || duration < 1 || duration > 1439)) {
+    throw const FormatException('Invalid task duration');
+  }
   _uuid(row['id'], 'task id');
   if (!row.containsKey('list_id') ||
       row['deleted'] is! int ||

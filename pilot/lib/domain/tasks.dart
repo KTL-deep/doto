@@ -27,6 +27,7 @@ class TaskEntry {
   final String notes;
   final String? dueDate;
   final int? dueMinutes;
+  final int? durationMinutes;
   final int? priority;
   final List<String> tags;
   final List<Subtask> subtasks;
@@ -51,6 +52,7 @@ class TaskEntry {
     this.notes = '',
     this.dueDate,
     this.dueMinutes,
+    this.durationMinutes,
     this.priority,
     List<String> tags = const <String>[],
     List<Subtask> subtasks = const <Subtask>[],
@@ -75,6 +77,7 @@ class TaskEntry {
     String? notes,
     Object? dueDate = _Unchanged.value,
     Object? dueMinutes = _Unchanged.value,
+    Object? durationMinutes = _Unchanged.value,
     Object? priority = _Unchanged.value,
     List<String>? tags,
     List<Subtask>? subtasks,
@@ -91,6 +94,7 @@ class TaskEntry {
       notes: notes ?? this.notes,
       dueDate: _nullable<String>(dueDate, this.dueDate),
       dueMinutes: _nullable<int>(dueMinutes, this.dueMinutes),
+      durationMinutes: _nullable<int>(durationMinutes, this.durationMinutes),
       priority: _nullable<int>(priority, this.priority),
       tags: tags ?? this.tags,
       subtasks: subtasks ?? this.subtasks,
@@ -103,6 +107,37 @@ class TaskEntry {
       occurrenceRoot: occurrenceRoot,
       createdAt: createdAt,
     );
+  }
+}
+
+extension TaskSchedule on TaskEntry {
+  // A midnight end is exclusive. Day arithmetic is calendar-based, even on DST changes.
+  String? get continuationDate {
+    final day = dueDate;
+    if (day == null || (dueMinutes ?? 0) + (durationMinutes ?? 0) <= 1440) {
+      return null;
+    }
+    final date = DateTime.tryParse(day);
+    if (date == null) return null;
+    return DateTime.utc(
+      date.year,
+      date.month,
+      date.day + 1,
+    ).toIso8601String().split('T').first;
+  }
+
+  String scheduleLabel({bool continuation = false}) {
+    String clock(int n) =>
+        '${(n ~/ 60).toString().padLeft(2, '0')}:${(n % 60).toString().padLeft(2, '0')}';
+    final start = dueMinutes;
+    final duration = durationMinutes;
+    if (start == null) {
+      return duration == null ? '' : 'Длит. ${clock(duration)}';
+    }
+    if (duration == null) return clock(start);
+    final end = start + duration;
+    if (continuation) return '00:00–${clock(end % 1440)}';
+    return '${clock(start)}–${clock(end % 1440)}${end >= 1440 ? ' (+1)' : ''}';
   }
 }
 

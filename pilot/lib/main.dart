@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -18,11 +20,13 @@ import 'platform/windows_reminders.dart';
 import 'sync/session.dart';
 import 'ui/backup_dialog.dart';
 import 'ui/sync_dialog.dart';
-import 'ui/ticktick_dialog.dart';
 import 'ui/day_planner.dart';
 import 'ui/productivity.dart';
 import 'ui/reminder_dialog.dart';
-import 'ui/task_boards.dart';
+part 'ui/layout.dart';
+part 'ui/filters.dart';
+part 'ui/time_wheels.dart';
+part 'ui/workspace_views.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -171,7 +175,7 @@ class DoToApp extends StatefulWidget {
 }
 
 class _DoToAppState extends State<DoToApp> {
-  bool _paper = false;
+  late final layout = _Layout.read(widget.recoveryDirectory);
 
   @override
   void dispose() {
@@ -188,7 +192,7 @@ class _DoToAppState extends State<DoToApp> {
     return MaterialApp(
       title: 'DoTo',
       debugShowCheckedModeBanner: false,
-      theme: _theme(_paper),
+      theme: _theme(layout.paper),
       themeAnimationDuration: Duration.zero,
       home: _Home(
         reminderService: widget.windowsReminders == null
@@ -199,8 +203,8 @@ class _DoToAppState extends State<DoToApp> {
         capture: widget.capture,
         recoveryDirectory: widget.recoveryDirectory,
         syncSession: widget.syncSession,
-        paper: _paper,
-        toggleTheme: () => setState(() => _paper = !_paper),
+        layout: layout,
+        toggleTheme: () => setState(() {}),
       ),
     );
   }
@@ -212,9 +216,11 @@ enum _Section {
   upcoming('Предстоящие', Icons.date_range_outlined),
   all('Все задачи', Icons.checklist_rounded),
   kanban('Канбан', Icons.view_kanban_outlined),
-  matrix('Матрица Эйзенхауэра', Icons.grid_view_rounded),
+  calendar('Календарь', Icons.calendar_month_outlined),
   completed('Завершённые', Icons.task_alt_rounded),
   trash('Корзина', Icons.delete_outline_rounded),
+  smart('Умные папки', Icons.folder_special_outlined),
+  tags('Теги', Icons.tag),
   custom('Список', Icons.list_rounded);
 
   const _Section(this.label, this.icon);
@@ -269,6 +275,7 @@ class _Draft {
     this.notes = '',
     this.date,
     this.minutes,
+    this.durationMinutes,
     this.priority,
     this.tags = const <String>[],
     this.listId,
@@ -281,6 +288,7 @@ class _Draft {
     notes: task.notes,
     date: task.dueDate,
     minutes: task.dueMinutes,
+    durationMinutes: task.durationMinutes,
     priority: task.priority,
     tags: List<String>.of(task.tags),
     listId: task.listId,
@@ -296,6 +304,7 @@ class _Draft {
   String notes;
   String? date;
   int? minutes;
+  int? durationMinutes;
   int? priority;
   List<String> tags;
   String? listId;
@@ -312,7 +321,7 @@ class _Home extends StatefulWidget {
     required this.capture,
     required this.recoveryDirectory,
     this.syncSession,
-    required this.paper,
+    required this.layout,
     required this.toggleTheme,
   });
 
@@ -321,7 +330,7 @@ class _Home extends StatefulWidget {
   final GlobalCapture? capture;
   final Directory? recoveryDirectory;
   final SyncSession? syncSession;
-  final bool paper;
+  final _Layout layout;
   final VoidCallback toggleTheme;
 
   @override
@@ -335,6 +344,17 @@ class _HomeState extends State<_Home> {
   List<TaskEntry> _tasks = <TaskEntry>[];
   List<TaskListEntry> _lists = <TaskListEntry>[];
   _Section _section = _Section.today;
+  String _tag = '';
+  String? _folderName;
+  void _filterSelection({String? name, String? tag}) {
+    setState(() {
+      if (name != null) _folderName = name;
+      if (tag != null) _tag = tag;
+      _selectedIds.clear();
+      _selecting = false;
+    });
+  }
+
   DateTime? _plannerDate;
   String? _listId;
   _Draft? _draft;
@@ -350,10 +370,19 @@ class _HomeState extends State<_Home> {
   bool _backupOpen = false;
   String? _shortcutIssue;
 
-  void _openProductivity(ProductivityMode mode) {
+  void _changeLayout(VoidCallback edit) {
+    setState(edit);
+    try {
+      layout.save();
+    } catch (_) {
+      _notice('Не удалось сохранить настройки на устройстве.');
+    }
+  }
+
+  void _openProductivity() {
     _scaffold.currentState?.closeDrawer();
     final store = widget.productivityStore;
-    final title = mode == ProductivityMode.focus ? 'Pomodoro' : 'Привычки';
+    const title = 'Pomodoro';
     if (store == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Раздел «$title» временно недоступен.')),
@@ -365,7 +394,10 @@ class _HomeState extends State<_Home> {
         builder: (context) => Scaffold(
           appBar: AppBar(title: Text(title)),
           body: SafeArea(
-            child: ProductivityScreen(store: store, mode: mode),
+            child: ProductivityScreen(
+              store: store,
+              mode: ProductivityMode.focus,
+            ),
           ),
         ),
       ),
@@ -382,11 +414,11 @@ class _HomeState extends State<_Home> {
       _draft == null &&
       (widget.capture == null || !_shortcutBusy);
 
-  Future<void> _openDataDialog({required bool sync}) async {
+  Future<void> _openDataDialog() async {
     final session = widget.syncSession;
     if (!mounted ||
         !_canOpenDataDialog ||
-        (sync && session == null) ||
+        session == null ||
         ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
@@ -401,16 +433,14 @@ class _HomeState extends State<_Home> {
         scaffold.closeEndDrawer();
       }
       final oldReminderIds = <String>{
-        if (sync && (Platform.isAndroid || widget.reminderService != null))
+        if (Platform.isAndroid || widget.reminderService != null)
           for (final task in _tasks)
             if (!task.deleted && !task.completed) task.id,
       };
       final changed = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
-        builder: (_) => sync
-            ? SyncDialog(session: session!)
-            : TickTickDialog(store: widget.store),
+        builder: (_) => SyncDialog(session: session),
       );
       if (!mounted || changed != true) return;
       ScaffoldMessenger.of(context).clearSnackBars();
@@ -455,11 +485,7 @@ class _HomeState extends State<_Home> {
       }
     } catch (_) {
       if (mounted) {
-        _notice(
-          sync
-              ? 'Не удалось выполнить синхронизацию.'
-              : 'Не удалось выполнить импорт из TickTick.',
-        );
+        _notice('Не удалось выполнить синхронизацию.');
       }
     } finally {
       if (mounted) {
@@ -667,6 +693,7 @@ class _HomeState extends State<_Home> {
       date: schedule.date,
       minutes: schedule.minutes,
       priority: parsed.priority,
+      recurrence: parsed.recurrence,
       tags: List<String>.of(parsed.tags),
       listId: !inbox && _section == _Section.custom ? _listId : null,
     );
@@ -677,7 +704,7 @@ class _HomeState extends State<_Home> {
     if (capture == null || !mounted) return;
     setState(() => _shortcutBusy = true);
     final issue = choice == null
-        ? await capture.start(_showCapture)
+        ? await capture.start(_showCapture, onSubmit: _submitCapture)
         : await capture.setShortcut(choice);
     if (!mounted) return;
     setState(() {
@@ -746,6 +773,30 @@ class _HomeState extends State<_Home> {
     if (mounted && choice != null) await _configureShortcut(choice);
   }
 
+  Future<String?> _submitCapture(String input) async {
+    if (!mounted || _busy || _backupOpen || _captureOpen) {
+      return 'Дождитесь завершения операции';
+    }
+    final draft = _parse(input, inbox: true);
+    if (draft.title.trim().isEmpty) return 'Введите название задачи';
+    var written = false;
+    await _run(
+      write: () async {
+        await widget.store.createTask(
+          title: draft.title.trim(),
+          dueDate: draft.date,
+          dueMinutes: draft.minutes,
+          durationMinutes: draft.durationMinutes,
+          priority: draft.priority,
+          tags: draft.tags,
+          recurrence: draft.recurrence,
+        );
+      },
+      onWritten: () => written = true,
+    );
+    return written ? null : 'Не удалось сохранить задачу';
+  }
+
   Future<void> _showCapture() async {
     if (!mounted || _captureOpen || ModalRoute.of(context)?.isCurrent != true) {
       return;
@@ -783,6 +834,7 @@ class _HomeState extends State<_Home> {
                     notes: draft.notes,
                     dueDate: draft.date,
                     dueMinutes: draft.minutes,
+                    durationMinutes: draft.durationMinutes,
                     priority: draft.priority,
                     tags: draft.tags,
                     listId: null,
@@ -904,6 +956,7 @@ class _HomeState extends State<_Home> {
             subtasks: subtasks,
             dueDate: date,
             dueMinutes: draft.minutes,
+            durationMinutes: draft.durationMinutes,
             priority: draft.priority,
             tags: draft.tags,
             listId: draft.listId,
@@ -916,6 +969,7 @@ class _HomeState extends State<_Home> {
               notes: draft.notes,
               dueDate: date,
               dueMinutes: draft.minutes,
+              durationMinutes: draft.durationMinutes,
               priority: draft.priority,
               tags: draft.tags,
               listId: draft.listId,
@@ -982,21 +1036,41 @@ class _HomeState extends State<_Home> {
     if (written && value) unawaited(_cancelAfterWrite(task));
   }
 
-  Future<void> _changeBoardStage(TaskEntry task, BoardStage stage) async {
+  Future<void> _changeBoardStage(TaskEntry task, String stage) async {
     if (_busy) return;
     if (_draft?.original?.id == task.id) {
       _notice('Сначала сохрани изменения задачи.');
       return;
     }
-    final completed = stage == BoardStage.done;
-    final boardStage = completed ? task.boardStage : stage.name;
-    if (task.completed == completed && task.boardStage == boardStage) return;
+    final completed = stage == 'done';
+    final boardStage = completed
+        ? task.boardStage
+        : stage == 'todo'
+        ? 'todo'
+        : 'doing';
+    if (layout.column(task) == stage) return;
+    void place() {
+      if (completed) return;
+      _changeLayout(() {
+        if (stage == 'todo' || stage == 'doing') {
+          layout.placements.remove(task.id);
+        } else {
+          layout.placements[task.id] = stage;
+        }
+      });
+    }
+
+    if (task.completed == completed && task.boardStage == boardStage) {
+      place();
+      return;
+    }
     var written = false;
     await _run(
       write: () => widget.store.saveTask(
         task.copyWith(boardStage: boardStage, completed: completed),
       ),
       onWritten: () {
+        place();
         written = true;
         if (_draft?.original?.id == task.id) _draft = null;
       },
@@ -1004,21 +1078,6 @@ class _HomeState extends State<_Home> {
     if (written && completed && !task.completed) {
       unawaited(_cancelAfterWrite(task));
     }
-  }
-
-  Future<void> _moveMatrixTask(TaskEntry task, MatrixQuadrant quadrant) async {
-    if (_busy || task.matrixQuadrant == quadrant.name) return;
-    if (_draft?.original?.id == task.id) {
-      _notice('Сначала сохрани изменения задачи.');
-      return;
-    }
-    await _run(
-      write: () =>
-          widget.store.saveTask(task.copyWith(matrixQuadrant: quadrant.name)),
-      onWritten: () {
-        if (_draft?.original?.id == task.id) _draft = null;
-      },
-    );
   }
 
   Future<void> _cancelAfterWrite(TaskEntry task) async {
@@ -1044,53 +1103,6 @@ class _HomeState extends State<_Home> {
       undo: offerUndo ? () => _delete(task, !value, offerUndo: false) : null,
     );
     if (written && value) unawaited(_cancelAfterWrite(task));
-  }
-
-  Future<void> _addList() async {
-    if (_busy) return;
-    _scaffold.currentState?.closeDrawer();
-    String name = '';
-    final result = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Новый список'),
-        content: TextFormField(
-          key: const ValueKey('list-name'),
-          autofocus: true,
-          maxLength: 80,
-          decoration: const InputDecoration(hintText: 'Название списка'),
-          onChanged: (value) => name = value,
-          onFieldSubmitted: (value) => Navigator.pop(dialogContext, value),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, name),
-            child: const Text('Создать'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || result == null) return;
-    final trimmed = result.trim();
-    if (trimmed.isEmpty) {
-      _notice('Введите название списка');
-      return;
-    }
-    if (_lists.any(
-      (item) => item.name.toLowerCase() == trimmed.toLowerCase(),
-    )) {
-      _notice('Такой список уже есть');
-      return;
-    }
-    await _run(
-      write: () async {
-        await widget.store.addList(trimmed);
-      },
-    );
   }
 
   Future<void> _removeList(TaskListEntry list) async {
@@ -1137,15 +1149,22 @@ class _HomeState extends State<_Home> {
     if (section == _Section.trash) return task.deleted;
     if (task.deleted) return false;
     if (section == _Section.completed) return task.completed;
+    if (section == _Section.smart) return folder?.matches(task, today) ?? false;
+    if (section == _Section.tags) {
+      return _tag.isEmpty ? task.tags.isNotEmpty : _hasTag(task, _tag);
+    }
     if (section == _Section.kanban) return true;
     if (task.completed) return false;
     return switch (section) {
       _Section.today => task.dueDate == today,
       _Section.inbox => task.listId == null,
       _Section.upcoming => (task.dueDate ?? '').compareTo(today) > 0,
-      _Section.all || _Section.kanban || _Section.matrix => true,
+      _Section.all || _Section.kanban || _Section.calendar => true,
       _Section.custom => task.listId == id,
-      _Section.completed || _Section.trash => false,
+      _Section.smart ||
+      _Section.tags ||
+      _Section.completed ||
+      _Section.trash => false,
     };
   }
 
@@ -1194,7 +1213,13 @@ class _HomeState extends State<_Home> {
         contentPadding: const EdgeInsets.only(left: 12, right: 8),
         horizontalTitleGap: 10,
         minLeadingWidth: 22,
-        leading: Icon(section?.icon ?? Icons.calendar_month_outlined, size: 21),
+        leading: Icon(
+          section?.icon ?? Icons.view_day_outlined,
+          size: 21,
+          color: list == null
+              ? null
+              : _fromHex(layout.colors[list.id] ?? '4285F4'),
+        ),
         title: Text(
           list?.name ?? section?.label ?? 'План дня',
           maxLines: 1,
@@ -1203,11 +1228,11 @@ class _HomeState extends State<_Home> {
         ),
         trailing: list != null
             ? IconButton(
-                key: ValueKey('remove-list-${list.id}'),
-                tooltip: 'Удалить список',
+                key: ValueKey('list-options-${list.id}'),
+                tooltip: 'Настроить список',
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.more_horiz, size: 20),
-                onPressed: () => _removeList(list),
+                onPressed: () => _listOptions(list),
               )
             : count > 0
             ? Text('$count', style: theme.textTheme.labelMedium)
@@ -1244,99 +1269,66 @@ class _HomeState extends State<_Home> {
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               children: [
-                for (final section in _Section.values) ...[
-                  if (section != _Section.custom) item(section),
-                  if (section == _Section.today) item(null),
-                ],
-                const Divider(height: 32, indent: 10, endIndent: 10),
-                Padding(
-                  padding: const EdgeInsets.only(left: 12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Списки',
-                          style: theme.textTheme.titleSmall,
+                for (final id in layout.order)
+                  if (!layout.hidden.contains(id))
+                    if (id == 'planner')
+                      item(null)
+                    else if (id == 'pomodoro')
+                      ListTile(
+                        key: const ValueKey('nav-pomodoro'),
+                        leading: const Icon(Icons.timer_outlined),
+                        title: const Text('Pomodoro'),
+                        onTap: _openProductivity,
+                      )
+                    else if (id == 'custom') ...[
+                      const Divider(),
+                      Row(
+                        children: [
+                          const Expanded(child: Text('Списки')),
+                          IconButton(
+                            key: const ValueKey('add-folder'),
+                            tooltip: 'Новая папка',
+                            onPressed: () => _folder(),
+                            icon: const Icon(Icons.create_new_folder_outlined),
+                          ),
+                          IconButton(
+                            key: const ValueKey('add-list'),
+                            tooltip: 'Новый список',
+                            onPressed: () => _listOptions(),
+                            icon: const Icon(Icons.add),
+                          ),
+                        ],
+                      ),
+                      for (final folder in layout.folders)
+                        ExpansionTile(
+                          key: PageStorageKey(folder),
+                          initiallyExpanded: true,
+                          tilePadding: EdgeInsets.zero,
+                          title: Text(folder, overflow: TextOverflow.ellipsis),
+                          leading: IconButton(
+                            tooltip: 'Переименовать папку',
+                            icon: const Icon(Icons.folder_outlined),
+                            onPressed: () => _folder(folder),
+                          ),
+                          children: [
+                            for (final list in _lists)
+                              if (layout.folderOf[list.id] == folder)
+                                item(_Section.custom, list: list),
+                          ],
                         ),
-                      ),
-                      IconButton(
-                        key: const ValueKey('add-list'),
-                        tooltip: 'Новый список',
-                        onPressed: _addList,
-                        icon: const Icon(Icons.add_rounded, size: 22),
-                      ),
-                    ],
-                  ),
-                ),
-                for (final list in _lists) item(_Section.custom, list: list),
-                const Divider(height: 32, indent: 10, endIndent: 10),
-                if (widget.capture != null)
-                  ListTile(
-                    key: const ValueKey('capture-settings'),
-                    leading: Icon(
-                      _shortcutIssue == null
-                          ? Icons.keyboard_outlined
-                          : Icons.warning_amber_rounded,
-                    ),
-                    title: const Text('Быстрое добавление'),
-                    subtitle: Text(widget.capture!.active.label),
-                    onTap: _shortcutBusy ? null : _shortcutSettings,
-                  ),
-                ListTile(
-                  key: const ValueKey('nav-pomodoro'),
-                  leading: const Icon(Icons.timer_outlined),
-                  title: const Text('Pomodoro'),
-                  onTap: () => _openProductivity(ProductivityMode.focus),
-                ),
-                ListTile(
-                  key: const ValueKey('nav-habits'),
-                  leading: const Icon(Icons.repeat_outlined),
-                  title: const Text('Привычки'),
-                  onTap: () => _openProductivity(ProductivityMode.habits),
-                ),
-                if (widget.syncSession != null)
-                  ListTile(
-                    key: const ValueKey('sync-settings'),
-                    leading: const Icon(Icons.sync_rounded),
-                    title: const Text('Синхронизация DoTo'),
-                    enabled: _canOpenDataDialog,
-                    onTap: _canOpenDataDialog
-                        ? () => _openDataDialog(sync: true)
-                        : null,
-                  ),
-                ListTile(
-                  key: const ValueKey('ticktick-import'),
-                  leading: const Icon(Icons.file_download_outlined),
-                  title: const Text('Импорт из TickTick'),
-                  enabled: _canOpenDataDialog,
-                  onTap: _canOpenDataDialog
-                      ? () => _openDataDialog(sync: false)
-                      : null,
-                ),
-                if (widget.recoveryDirectory != null)
-                  ListTile(
-                    key: const ValueKey('backup-settings'),
-                    leading: const Icon(Icons.backup_outlined),
-                    title: const Text('Резервная копия'),
-                    subtitle: const Text(
-                      'Таймер, история Pomodoro и привычки хранятся только на этом устройстве, не синхронизируются и не входят в резервную копию задач.',
-                    ),
-                    enabled: _canBackup,
-                    onTap: _canBackup ? _openBackup : null,
-                  ),
-                ListTile(
-                  key: const ValueKey('theme-toggle'),
-                  leading: Icon(
-                    widget.paper
-                        ? Icons.dark_mode_outlined
-                        : Icons.light_mode_outlined,
-                  ),
-                  title: Text(widget.paper ? 'Графит' : 'Бумага'),
-                  onTap: widget.toggleTheme,
-                ),
-                const SizedBox(height: 12),
+                      for (final list in _lists)
+                        if (!layout.folders.contains(layout.folderOf[list.id]))
+                          item(_Section.custom, list: list),
+                    ] else
+                      item(_Section.values.byName(id)),
               ],
             ),
+          ),
+          ListTile(
+            key: const ValueKey('settings'),
+            leading: const Icon(Icons.settings_outlined),
+            title: const Text('Настройки'),
+            onTap: _settings,
           ),
         ],
       ),
@@ -1345,7 +1337,8 @@ class _HomeState extends State<_Home> {
 
   bool get _supportsBulk =>
       _plannerDate == null &&
-      !const {'kanban', 'matrix', 'eisenhower'}.contains(_section.name);
+      _section != _Section.kanban &&
+      _section != _Section.calendar;
 
   void _toggleBulkTask(String id) {
     if (_busy || !_selecting || _draft != null) return;
@@ -1421,7 +1414,7 @@ class _HomeState extends State<_Home> {
             for (final value in const [1, 2, 3, 0])
               SimpleDialogOption(
                 onPressed: () => Navigator.pop(context, value),
-                child: Text(value == 0 ? 'Без приоритета' : 'P$value'),
+                child: _flag(value, label: true),
               ),
           ],
         ),
@@ -1628,6 +1621,8 @@ class _HomeState extends State<_Home> {
               if (draft?.date != null) _dateLabel(draft!.date!),
               if (draft?.minutes != null) _clock(draft!.minutes!),
               if (draft?.priority != null) 'P${draft!.priority}',
+              if (draft != null && draft.recurrence != 'none')
+                _recurrences[draft.recurrence]!,
               if (draft != null) ...draft.tags.map((tag) => '#$tag'),
             ];
             return Column(
@@ -1696,7 +1691,8 @@ class _HomeState extends State<_Home> {
           _section != _Section.today &&
           _section != _Section.upcoming)
         _dateLabel(task.dueDate!),
-      if (task.dueMinutes != null) _clock(task.dueMinutes!),
+      if (task.dueMinutes != null || task.durationMinutes != null)
+        task.scheduleLabel(),
       if (task.priority != null) 'P${task.priority}',
       if (task.recurrence != 'none')
         _recurrences[task.recurrence] ?? task.recurrence,
@@ -1740,6 +1736,10 @@ class _HomeState extends State<_Home> {
                     if (value != null) _complete(task, value);
                   },
                 ),
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: _flag(task.priority),
+              ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1819,8 +1819,9 @@ class _HomeState extends State<_Home> {
               _Section.inbox => 'Во входящих пусто',
               _Section.all ||
               _Section.kanban ||
-              _Section.matrix ||
+              _Section.calendar ||
               _Section.custom => 'Задач пока нет',
+              _Section.smart || _Section.tags => 'Нет подходящих задач',
             };
       return Center(
         child: SingleChildScrollView(
@@ -1882,32 +1883,15 @@ class _HomeState extends State<_Home> {
   }
 
   Widget _taskContent(List<TaskEntry> tasks, String today) {
-    if (_section != _Section.kanban && _section != _Section.matrix) {
-      return _checklist(tasks);
+    if (_section == _Section.kanban) return _board(tasks);
+    if (_section == _Section.calendar) {
+      return _MonthView(
+        tasks: tasks,
+        onOpen: (t) => _open(_Draft.edit(t)),
+        onAdd: (date) => _open(_Draft(title: '', date: _day(date))),
+      );
     }
-    return TaskBoards(
-      mode: _section == _Section.kanban
-          ? BoardMode.kanban
-          : BoardMode.eisenhower,
-      tasks: tasks,
-      stages: <String, BoardStage>{
-        for (final task in tasks)
-          task.id: task.completed
-              ? BoardStage.done
-              : task.boardStage == 'doing'
-              ? BoardStage.doing
-              : BoardStage.todo,
-      },
-      overrides: <String, MatrixQuadrant>{
-        for (final task in tasks)
-          for (final quadrant in MatrixQuadrant.values)
-            if (quadrant.name == task.matrixQuadrant) task.id: quadrant,
-      },
-      today: DateTime.parse(today),
-      onOpen: (task) => _open(_Draft.edit(task)),
-      onStageChanged: _changeBoardStage,
-      onMatrixMove: _moveMatrixTask,
-    );
+    return _checklist(tasks);
   }
 
   Widget _middle(bool wide, String today) {
@@ -1915,6 +1899,9 @@ class _HomeState extends State<_Home> {
     return Column(
       children: [
         _header(wide, tasks),
+        if (!_selecting &&
+            (_section == _Section.smart || _section == _Section.tags))
+          _filterPanel(),
         if (_searching)
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
@@ -1953,6 +1940,9 @@ class _HomeState extends State<_Home> {
         ),
         if (!_selecting &&
             _plannerDate == null &&
+            _section != _Section.calendar &&
+            _section != _Section.tags &&
+            _section != _Section.smart &&
             _section != _Section.completed &&
             _section != _Section.trash) ...[
           const Divider(height: 1),
@@ -2079,7 +2069,9 @@ class _HomeState extends State<_Home> {
                           children: [
                             Visibility(
                               visible: !editing,
-                              maintainState: _plannerDate != null,
+                              maintainState:
+                                  _plannerDate != null ||
+                                  _section == _Section.calendar,
                               child: _middle(false, today),
                             ),
                             if (editing) _details(false),
@@ -2289,28 +2281,23 @@ class _EditorState extends State<_Editor> {
     setState(() => draft.date = _day(result));
   }
 
-  Future<void> _pickTime() async {
-    final minutes = draft.minutes;
-    final result = await showTimePicker(
+  Future<void> _pickTime({bool duration = false}) async {
+    final now = TimeOfDay.now();
+    final initial = duration
+        ? draft.durationMinutes ?? 30
+        : draft.minutes ?? now.hour * 60 + now.minute;
+    final result = await showDialog<int>(
       context: context,
-      initialTime: minutes == null
-          ? TimeOfDay.now()
-          : TimeOfDay(hour: minutes ~/ 60, minute: minutes % 60),
-      helpText: 'Выберите время',
-      cancelText: 'Отмена',
-      confirmText: 'Готово',
-      hourLabelText: 'Часы',
-      minuteLabelText: 'Минуты',
-      errorInvalidText: 'Проверьте время',
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
-        child: child!,
-      ),
+      builder: (_) => _TimeWheels(initial, duration: duration),
     );
     if (!mounted || result == null) return;
     setState(() {
-      draft.minutes = result.hour * 60 + result.minute;
-      draft.date ??= _day(DateTime.now());
+      if (duration) {
+        draft.durationMinutes = result;
+      } else {
+        draft.minutes = result;
+        draft.date ??= _day(DateTime.now());
+      }
     });
   }
 
@@ -2473,29 +2460,43 @@ class _EditorState extends State<_Editor> {
                     : () => setState(() => draft.minutes = null),
               ),
               const SizedBox(height: 16),
+              _picker(
+                name: 'duration',
+                icon: Icons.timelapse,
+                label: draft.durationMinutes == null
+                    ? 'Длительность'
+                    : 'Длительность · ${_clock(draft.durationMinutes!)}',
+                pick: () => _pickTime(duration: true),
+                clear: draft.durationMinutes == null
+                    ? null
+                    : () => setState(() => draft.durationMinutes = null),
+              ),
+              const SizedBox(height: 14),
+              Text('Приоритет', style: theme.textTheme.labelMedium),
+              const SizedBox(height: 6),
               DropdownButtonFormField<int>(
                 key: const ValueKey('edit-priority'),
                 initialValue: draft.priority ?? 0,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Приоритет'),
+                decoration: const InputDecoration(),
                 items: [
                   for (final priority in priorities)
                     DropdownMenuItem<int>(
                       value: priority,
-                      child: Text(
-                        priority == 0 ? 'Без приоритета' : 'P$priority',
-                      ),
+                      child: _flag(priority, label: true),
                     ),
                 ],
                 onChanged: (value) =>
                     draft.priority = value == 0 ? null : value,
               ),
               const SizedBox(height: 14),
+              Text('Повторение', style: theme.textTheme.labelMedium),
+              const SizedBox(height: 6),
               DropdownButtonFormField<String>(
                 key: const ValueKey('edit-recurrence'),
                 initialValue: draft.recurrence,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Повторение'),
+                decoration: const InputDecoration(),
                 items: [
                   for (final entry in recurrences.entries)
                     DropdownMenuItem<String>(
@@ -2508,11 +2509,13 @@ class _EditorState extends State<_Editor> {
                 },
               ),
               const SizedBox(height: 14),
+              Text('Список', style: theme.textTheme.labelMedium),
+              const SizedBox(height: 6),
               DropdownButtonFormField<String>(
                 key: const ValueKey('edit-list'),
                 initialValue: listId ?? '',
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Список'),
+                decoration: const InputDecoration(),
                 items: [
                   const DropdownMenuItem<String>(
                     value: '',

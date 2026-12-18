@@ -9,6 +9,7 @@ final class QuickAdd {
     this.hour,
     this.minute,
     this.priority,
+    this.recurrence = 'none',
     List<String> tags = const <String>[],
   }) : tags = List<String>.unmodifiable(tags);
 
@@ -17,6 +18,7 @@ final class QuickAdd {
   final int? hour;
   final int? minute;
   final int? priority;
+  final String recurrence;
   final List<String> tags;
 }
 
@@ -35,14 +37,16 @@ final _priorityPattern = RegExp(r'^!([1-3])$');
 ///
 /// Recognizes ^сегодня, ^завтра, ^послезавтра (case-insensitive),
 /// yyyy-mm-dd or ^yyyy-mm-dd, @HH:mm, !1 through !3, and #tags.
+/// Recurrence markers are *daily, *weekly, *monthly or Russian equivalents.
 /// Relative dates use the calendar components of [now].
 ///
-/// The first valid date, time and priority win. Later occurrences and
+/// The first valid date, time, priority and recurrence win. Later occurrences and
 /// malformed markers remain in the title, including their punctuation.
 /// All valid tags are consumed and deduplicated case-insensitively,
-/// preserving their first spelling and order. Title whitespace is collapsed.
+/// preserving their first spelling and order. Keep spacing between adjacent title tokens.
 QuickAdd parseQuickAdd(String input, {required DateTime now}) {
-  final titleTokens = <String>[];
+  final title = StringBuffer();
+  int? lastEnd;
   final tags = <String>[];
   final seenTags = <String>{};
 
@@ -50,6 +54,7 @@ QuickAdd parseQuickAdd(String input, {required DateTime now}) {
   int? hour;
   int? minute;
   int? priority;
+  String? recurrence;
 
   for (final match in _tokenPattern.allMatches(input)) {
     final token = match.group(0)!;
@@ -90,15 +95,31 @@ QuickAdd parseQuickAdd(String input, {required DateTime now}) {
       }
     }
 
-    titleTokens.add(token);
+    if (recurrence == null && token.startsWith('*')) {
+      recurrence = switch (token.toLowerCase()) {
+        '*daily' || '*ежедневно' => 'daily',
+        '*weekly' || '*еженедельно' => 'weekly',
+        '*monthly' || '*ежемесячно' => 'monthly',
+        _ => null,
+      };
+      if (recurrence != null) continue;
+    }
+
+    if (lastEnd != null) {
+      final gap = input.substring(lastEnd, match.start);
+      title.write(gap.trim().isEmpty ? gap : ' ');
+    }
+    title.write(token);
+    lastEnd = match.end;
   }
 
   return QuickAdd(
-    title: titleTokens.join(' '),
+    title: title.toString(),
     date: date,
     hour: hour,
     minute: minute,
     priority: priority,
+    recurrence: recurrence ?? 'none',
     tags: tags,
   );
 }

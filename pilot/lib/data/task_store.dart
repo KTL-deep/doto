@@ -20,7 +20,9 @@ class BackupSummary {
 }
 
 class TaskStore {
-  static const int _schemaVersion = 3;
+  static const int _schemaVersion = 4;
+  static const _durationColumn =
+      'duration_minutes INTEGER CHECK (duration_minutes BETWEEN 1 AND 1439)';
   static const Set<String> _boardStages = {'todo', 'doing'};
   static const Set<String> _quadrants = {
     'urgentImportant',
@@ -71,6 +73,7 @@ class TaskStore {
               notes TEXT NOT NULL,
               due_date TEXT,
               due_minutes INTEGER CHECK (due_minutes BETWEEN 0 AND 1439),
+$_durationColumn,
               priority INTEGER CHECK (priority BETWEEN 1 AND 3),
               tags TEXT NOT NULL,
               list_id TEXT REFERENCES task_lists(id) ON DELETE SET NULL,
@@ -95,6 +98,9 @@ class TaskStore {
           await _SyncMetadata.create(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 4) {
+            await db.execute('ALTER TABLE tasks ADD COLUMN $_durationColumn');
+          }
           if (oldVersion < 2) await _SyncMetadata.create(db);
           if (oldVersion < 3) {
             await db.execute('ALTER TABLE tasks ADD COLUMN $_subtasksColumn');
@@ -144,7 +150,7 @@ class TaskStore {
   }
 
   /// Reads both tables from one SQLite snapshot, including trash and history.
-  /// Version 2 uses database column names and arrays for tags and subtasks.
+  /// Version 3 adds duration. Keep v2 when no task has a duration.
   /// Restore also accepts exact version 1 records with metadata defaults.
   Future<String> exportBackup() => _db.transaction<String>(_exportBackup);
 
@@ -170,14 +176,16 @@ class TaskStore {
     if (lists.length > _Backup.maxLists || tasks.length > _Backup.maxTasks) {
       throw const FormatException('Too many records for a backup');
     }
+    final durations = tasks.any((row) => row['duration_minutes'] != null);
     return <String, Object?>{
       'magic': _Backup.magic,
-      'version': _Backup.version,
+      'version': durations ? 3 : _Backup.version,
       'lists': lists,
       'tasks': <Map<String, Object?>>[
         for (final row in tasks)
           <String, Object?>{
-            ...row,
+            for (final e in row.entries)
+              if (durations || e.key != 'duration_minutes') e.key: e.value,
             'tags': jsonDecode(row['tags'] as String),
             'subtasks': jsonDecode(row['subtasks'] as String),
           },
@@ -288,6 +296,7 @@ class TaskStore {
     String notes = '',
     String? dueDate,
     int? dueMinutes,
+    int? durationMinutes,
     int? priority,
     List<String> tags = const <String>[],
     List<Subtask> subtasks = const <Subtask>[],
@@ -302,6 +311,7 @@ class TaskStore {
       notes: notes,
       dueDate: dueDate,
       dueMinutes: dueMinutes,
+      durationMinutes: durationMinutes,
       priority: priority,
       tags: tags,
       subtasks: subtasks,
@@ -330,15 +340,17 @@ class TaskStore {
     (task) => task.deleted == value ? task : task.copyWith(deleted: value),
   );
 
-  Future<void> addList(String name) async {
+  Future<String> addList(String name) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError.value(name, 'name', 'List name must not be blank');
     }
+    final id = _newId();
     await _db.insert('task_lists', <String, Object?>{
-      'id': _newId(),
+      'id': id,
       'name': trimmed,
     });
+    return id;
   }
 
   /// ON DELETE SET NULL moves only this list's tasks to the inbox atomically.
@@ -475,6 +487,7 @@ class TaskStore {
       notes: source.notes,
       dueDate: next.toIso8601String().substring(0, 10),
       dueMinutes: source.dueMinutes,
+      durationMinutes: source.durationMinutes,
       priority: source.priority,
       tags: source.tags,
       subtasks: [
@@ -502,6 +515,7 @@ class TaskStore {
     'notes': task.notes,
     'due_date': task.dueDate,
     'due_minutes': task.dueMinutes,
+    'duration_minutes': task.durationMinutes,
     'priority': task.priority,
     'tags': jsonEncode(task.tags),
     'subtasks': jsonEncode([for (final item in task.subtasks) item.toJson()]),
@@ -529,6 +543,7 @@ class TaskStore {
       notes: row['notes'] as String,
       dueDate: row['due_date'] as String?,
       dueMinutes: row['due_minutes'] as int?,
+      durationMinutes: row['duration_minutes'] as int?,
       priority: row['priority'] as int?,
       tags: tags.cast<String>(),
       subtasks: _Backup._decodeSubtasks(jsonDecode(row['subtasks'] as String)),
@@ -550,6 +565,10 @@ class TaskStore {
     final date = task.dueDate;
     if (date != null) _parseDate(date);
     final minutes = task.dueMinutes;
+    final duration = task.durationMinutes;
+    if (duration != null && (duration < 1 || duration > 1439)) {
+      throw RangeError.range(duration, 1, 1439, 'durationMinutes');
+    }
     if (minutes != null && (minutes < 0 || minutes > 1439)) {
       throw RangeError.range(minutes, 0, 1439, 'dueMinutes');
     }
@@ -696,13 +715,17 @@ class _Backup {
     final header = _record(jsonDecode(input), _headerKeys);
     if (header['magic'] != magic ||
         header['version'] is! int ||
-        (header['version'] != 1 && header['version'] != version)) {
+        (!const {1, version, 3}.contains(header['version']))) {
       throw const FormatException('Unrecognized backup format or version');
     }
     final rawLists = _array(header['lists'], maxLists, 'lists');
     final rawTasks = _array(header['tasks'], maxTasks, 'tasks');
     final legacy = header['version'] == 1;
-    final taskKeys = legacy ? _legacyTaskKeys : _taskKeys;
+    final taskKeys = legacy
+        ? _legacyTaskKeys
+        : header['version'] == 3
+        ? {..._taskKeys, 'duration_minutes'}
+        : _taskKeys;
     // Include nested checklist objects when detecting repeated JSON keys.
     var expectedMembers =
         _headerKeys.length +
@@ -751,6 +774,7 @@ class _Backup {
       _text(row['recurrence'], 'recurrence');
       if (row['due_date'] != null) _text(row['due_date'], 'due_date');
       _optionalInteger(row['due_minutes'], 0, 1439, 'due_minutes');
+      _optionalInteger(row['duration_minutes'], 1, 1439, 'duration_minutes');
       _optionalInteger(row['priority'], 1, 3, 'priority');
       _integer(row['completed'], 0, 1, 'completed');
       _integer(row['deleted'], 0, 1, 'deleted');
@@ -780,6 +804,7 @@ class _Backup {
 
       final stored = <String, Object?>{
         ...row,
+        'duration_minutes': row['duration_minutes'],
         'tags': jsonEncode(tags),
         'subtasks': jsonEncode([for (final item in subtasks) item.toJson()]),
       };
@@ -940,7 +965,7 @@ class _Backup {
       0,
       _headerKeys.length,
       maxTasks,
-      _taskKeys.length,
+      _taskKeys.length + 1,
       max(_maxTags, _maxSubtasks),
       _subtaskKeys.length,
     ];

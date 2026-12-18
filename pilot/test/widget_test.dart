@@ -28,6 +28,47 @@ void main() {
 
   for (final size in const [Size(390, 844), Size(1280, 800)]) {
     final mobile = size.width < 900;
+    testWidgets('Быстрый повтор на экране $size', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      sqfliteFfiInit();
+      final store = await TaskStore.open(
+        databaseFactoryFfiNoIsolate,
+        inMemoryDatabasePath,
+      );
+      try {
+        await tester.pumpWidget(DoToApp(store: store));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('quick-add')),
+          'Полить цветы ^сегодня *еженедельно',
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Каждую неделю'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('quick-submit')));
+        await tester.pumpAndSettle();
+        final task = (await store.tasks()).single;
+        expect(task.title, 'Полить цветы');
+        expect(task.recurrence, 'weekly');
+        await tester.tap(find.byKey(ValueKey('complete-${task.id}')));
+        await tester.pumpAndSettle();
+        final next = (await store.tasks()).singleWhere((t) => !t.completed);
+        final due = DateTime.parse(task.dueDate!);
+        expect(
+          DateTime.parse(next.dueDate!),
+          DateTime(due.year, due.month, due.day + 7),
+        );
+        expect(next.recurrence, 'weekly');
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        await store.close();
+      }
+    });
+
     testWidgets(
       '${mobile ? 'Телефон' : 'Компьютер'} — создание, редактирование и отмена завершения',
       (tester) async {

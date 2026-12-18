@@ -18,6 +18,7 @@ class FlutterWindow : public Win32Window {
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
+  bool HandleCaptureMessage(MSG* message);
 
  protected:
   // Win32Window:
@@ -40,6 +41,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       reminders_channel_;
 
+  HWND quick_dialog_ = nullptr;
+  void OpenCapture();
+  static INT_PTR CALLBACK QuickProc(HWND, UINT, WPARAM, LPARAM);
   void ResetCapture();
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> capture_channel_;
   HWND capture_window_ = nullptr;
